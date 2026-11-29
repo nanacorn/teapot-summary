@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         티팟 AI 요약 (장기기억용)
 // @namespace    https://teapotchat.com/
-// @version      3.2.0
+// @version      3.5.0
 // @updateURL    https://raw.githubusercontent.com/nanacorn/teapot-summary/main/teapot-summary.user.js
 // @downloadURL  https://raw.githubusercontent.com/nanacorn/teapot-summary/main/teapot-summary.user.js
-// @description  티팟 요약 메모리 칸 하나의 턴 구간만 내 Gemini API로 한국어 요약해 옆 서랍에 보여 주고, 버튼을 누르면 그 칸에 넣는다
+// @description  티팟 채팅을 내 Gemini API로 한국어 장기기억으로 정리해 티팟의 장기기억 칸에 넣는다(수동·자동)
 // @author       nanacorn
 // @match        https://teapotchat.com/*
 // @grant        none
@@ -14,15 +14,16 @@
 (function () {
     'use strict';
 
-    const VERSION = '3.2.0'; // 헤더의 @version과 같은 값으로 맞출 것 (팝업 제목에 표시)
+    const VERSION = '3.5.0'; // 헤더의 @version과 같은 값으로 맞출 것 (팝업 제목에 표시)
 
     const LS = {
         provider: 'teapot_ext_provider', // 'vertex' | 'aistudio'
         vkey: 'teapot_ext_vertex_key',
         key: 'teapot_ext_gemini_key',
         model: 'teapot_ext_gemini_model',
-        limit: 'teapot_ext_char_limit',
         prompt: 'teapot_ext_custom_prompt',
+        compress: 'teapot_ext_compress_prompt',
+        long: 'teapot_ext_long_settings',
     };
 
     const DEFAULT_PROMPT = `# 📔 장기기억 요약 프롬프트
@@ -144,112 +145,108 @@
         return out;
     }
 
-    // 화면에 보이는 메시지를 위에서 아래로 수집 (목록이 가상화되어 있어도 되게 스크롤하며 모은다)
-    async function collectMessages(onProgress) {
+    // 메시지의 턴 번호. 티팟 화면 데이터의 index가 곧 칸의 '(a~b턴)'에 쓰는 번호다(인사말 0, 유저 입력과 그 답변은 같은 번호).
+    function turnOf(el) {
+        const key = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
+        for (let f = key && el[key], i = 0; f && i < 12; i++, f = f.return) {
+            const n = f.memoizedProps?.rawMessage?.index ?? f.memoizedProps?.row?.index;
+            if (typeof n === 'number') return n;
+        }
+        return null;
+    }
+
+    const STOPPED = '중지했습니다.';
+    const checkStop = signal => { if (signal?.aborted) throw new Error(STOPPED); };
+
+    // from~to턴의 메시지를 모은다. 긴 방은 화면에 일부만 올라와 있어서, 필요한 구간이 나올 때까지 위(또는 아래)로 불러온다.
+    async function collectTurns(from, to, onProgress, signal) {
         const sc = getScroller();
         if (!sc) throw new Error('채팅 영역을 찾지 못했습니다. 채팅방 화면에서 실행해 주세요.');
+        const roomId = getRoomId();
+        const seen = new Map(); // key -> {turn, role, order, text, status}
+        const answered = new Set(); // 캐릭터 답변까지 읽은 턴
 
-        const seen = new Map(); // key -> {role,text}
-        const order = [];
+        // 읽을 구간의 메시지를 담고, 지금 화면에 올라와 있는 턴 범위를 돌려준다
         const grab = () => {
+            let lo = Infinity, hi = -Infinity, count = 0;
             sc.querySelectorAll('[data-capture-speaker]').forEach(el => {
+                const turn = turnOf(el);
+                if (turn === null) return;
+                lo = Math.min(lo, turn);
+                hi = Math.max(hi, turn);
+                count++;
+                if (turn < from || turn > to) return;
                 const holder = el.closest('[data-message-id]') || el.closest('[data-turn-key]') || sc;
-                const all = holder.querySelectorAll('[data-capture-speaker]');
-                const idx = [...all].indexOf(el);
-                const key = (holder.getAttribute('data-message-id') || holder.getAttribute('data-turn-key') || 'x') + ':' + el.getAttribute('data-capture-speaker') + ':' + idx;
+                const role = el.getAttribute('data-capture-speaker');
+                const order = [...holder.querySelectorAll('[data-capture-speaker]')].indexOf(el);
+                const key = turn + ':' + (holder.getAttribute('data-message-id') || holder.getAttribute('data-turn-key') || '') + ':' + role + ':' + order;
+                if (role !== 'user') answered.add(turn);
+                if (seen.has(key)) return; // 읽은 메시지는 다시 읽지 않는다(긴 방에서 느려지지 않게)
                 const text = cleanText(el.innerText || el.textContent);
                 const status = extractStatus(getRawText(el));
-                if (!text && !status) return;
-                if (!seen.has(key)) { seen.set(key, { role: el.getAttribute('data-capture-speaker'), text, status }); order.push(key); }
-                else {
-                    const cur = seen.get(key);
-                    if (text.length > cur.text.length) cur.text = text;
-                    if (status && !cur.status) cur.status = status;
-                }
+                if (text || status) seen.set(key, { turn, role, order, text, status });
             });
+            return { lo, hi, count };
         };
 
-        const startTop = sc.scrollTop;
+        const missing = () => {
+            const list = [];
+            for (let t = from; t <= to; t++) if (!answered.has(t)) list.push(t);
+            return list;
+        };
+
         // 티팟은 화면 밖 메시지를 그리지 않아(content-visibility:auto) innerText가 비어 나온다. 읽는 동안만 전부 그리게 한다.
         const style = document.createElement('style');
         style.textContent = '.tpn-reading,.tpn-reading *{content-visibility:visible!important}';
         document.head.appendChild(style);
         sc.classList.add('tpn-reading');
         try {
-            // 1) 맨 위까지: 위쪽 메시지가 늦게 불러와지는 경우를 기다린다
-            let lastH = -1, same = 0;
-            for (let i = 0; i < 40 && same < 3; i++) {
-                sc.scrollTop = 0;
-                await sleep(350);
-                same = sc.scrollHeight === lastH ? same + 1 : 0;
-                lastH = sc.scrollHeight;
-                if (onProgress) onProgress('위쪽 대화 불러오는 중…');
+            let last = '', lastChange = Date.now();
+            for (;;) {
+                checkStop(signal);
+                if (getRoomId() !== roomId) throw new Error('읽는 중에 채팅방이 바뀌었습니다.');
+                const view = grab();
+                const left = missing();
+                if (!left.length) break;
+                if (!view.count && Date.now() - lastChange > 5000) throw new Error('메시지의 턴 번호를 읽지 못했습니다. 티팟 화면 구조가 바뀐 것 같습니다.');
+                const up = left[0] <= view.lo;
+                const mark = [view.lo, view.hi, view.count, left.length, up ? '' : Math.round(sc.scrollTop)].join();
+                if (mark !== last) { last = mark; lastChange = Date.now(); }
+                else if (Date.now() - lastChange > 15000) throw new Error(`${left[0]}턴 대화를 불러오지 못했습니다. 새로고침한 뒤 다시 해 주세요.`);
+                onProgress(`대화 불러오는 중… ${to - from + 1 - left.length}/${to - from + 1}턴`);
+                if (up) {
+                    // 맨 위에 이미 있으면 살짝 내렸다 올려야 이전 대화를 더 불러온다
+                    if (sc.scrollTop < 5) { sc.scrollTop = 60; await sleep(30); }
+                    sc.scrollTop = 0;
+                } else {
+                    if (sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 5) { sc.scrollTop -= 60; await sleep(30); }
+                    sc.scrollTop = sc.scrollHeight; // 올라와 있는 메시지는 위에서 다 담았으니 끝으로 바로 내린다
+                }
+                await sleep(250);
             }
-            // 2) 위에서 아래로 훑으며 수집
-            grab();
-            const step = Math.max(200, Math.floor(sc.clientHeight * 0.7));
-            for (let y = 0; y < sc.scrollHeight + step; y += step) {
-                sc.scrollTop = y;
-                await sleep(120);
-                grab();
-            }
-            sc.scrollTop = sc.scrollHeight;
-            await sleep(200);
-            grab();
         } finally {
             sc.classList.remove('tpn-reading');
             style.remove();
         }
-        sc.scrollTop = startTop === 0 ? sc.scrollHeight : startTop;
+        sc.scrollTop = sc.scrollHeight;
 
-        return order.map(k => ({ key: k, ...seen.get(k) }));
+        // 턴 순서 → 유저 먼저 → 화면에 놓인 순서
+        return [...seen.values()].sort((a, b) => a.turn - b.turn || (a.role === 'user' ? 0 : 1) - (b.role === 'user' ? 0 : 1) || a.order - b.order);
     }
 
-    // ------------------------------------------------ 방별 보관 (장기기억·기준점·기록)
+    // ------------------------------------------------ 방별 보관
     const ROOM_PREFIX = 'teapot_ext_room_';
-    const HISTORY_MAX = 3;
-
     const getRoomId = () => (location.pathname.match(/^\/chat\/([^/]+)/) || [])[1] || '';
 
-    // 방 = { slots: { 칸 번호: { memory, range, history, original } }, replaced(3.1에서 넣기 전 티팟 원본) }
+    // 방 = { long: 장기기억 보관본 }. 예전 버전이 남긴 다른 값은 건드리지 않고 그대로 둔다.
     function loadRoom(id) {
-        let data = null;
-        try { data = JSON.parse(localStorage.getItem(ROOM_PREFIX + id) || 'null'); } catch (_) {}
-        return { ...data, slots: data?.slots || {}, replaced: data?.replaced || null };
+        try { return JSON.parse(localStorage.getItem(ROOM_PREFIX + id) || 'null') || {}; }
+        catch (_) { return {}; }
     }
 
     function saveRoom(id, room) {
         try { localStorage.setItem(ROOM_PREFIX + id, JSON.stringify(room)); return true; }
         catch (_) { showToast('브라우저 저장 공간이 가득 차 보관하지 못했습니다.'); return false; }
-    }
-
-    const slotOf = (room, number) => ({ memory: '', range: null, history: [], original: null, ...room.slots[number] });
-
-    // 복사하거나 넣은 결과를 칸별로 보관한다. 기록은 칸마다 최신 HISTORY_MAX개만 남긴다.
-    function commitSlot(id, number, memory, range) {
-        const room = loadRoom(id);
-        const slot = slotOf(room, number);
-        const entry = { memory, range, savedAt: Date.now() };
-        if (slot.history[0]?.memory === memory) slot.history[0] = entry;
-        else slot.history.unshift(entry);
-        room.slots[number] = { ...slot, memory, range, history: slot.history.slice(0, HISTORY_MAX) };
-        return saveRoom(id, room);
-    }
-
-    // ------------------------------------------------------------- 턴 세기
-    // 티팟의 1턴 = 첫 인사말 뒤의 캐릭터 답변 1개. 유저 메시지는 바로 다음 답변의 턴에 속한다.
-    // (유저 입력 없이 이어진 답변도 1턴이라 유저 메시지 수로 세면 어긋난다.)
-    function numberTurns(msgs) {
-        const idOf = m => { const id = m.key.split(':')[0]; return id === 'x' ? m.key : id; };
-        const greeting = msgs.length && msgs[0].role !== 'user' ? idOf(msgs[0]) : null;
-        const counted = new Set();
-        const list = msgs.map(m => {
-            const id = idOf(m);
-            if (m.role === 'user') return { ...m, turn: counted.size + 1 };
-            if (id !== greeting) counted.add(id);
-            return { ...m, turn: Math.max(1, counted.size) };
-        });
-        return { list, total: counted.size };
     }
 
     const toLog = msgs => msgs.map(m => (m.role === 'user' ? 'User' : 'Character') + ': ' + m.text + (m.status ? '\n[상태창: ' + m.status + ']' : '')).join('\n\n');
@@ -258,28 +255,10 @@
     const targetOf = limit => Math.floor(limit * 0.85);
     const getSystemPrompt = () => localStorage.getItem(LS.prompt) || DEFAULT_PROMPT;
 
-    // 티팟 칸 하나의 구간만 요약한다. 앞 칸 요약이 있으면 참고로만 준다.
-    function summarizeSlot(api, log, range, limit, before) {
-        const reference = before ? `[이전 구간 요약]은 참고용입니다. 따로 보관되므로 옮겨 쓰거나 고쳐 쓰지 마세요. 거기 있던 떡밥이 이번에 풀렸으면 '해소'로 적습니다.
-
-[이전 구간 요약 시작]
-${before}
-[이전 구간 요약 끝]
-
-` : '';
-        return callModel(api.provider, api.key, api.model, getSystemPrompt(), `[초강력 지시사항]
-[채팅 내역]은 ${range[0]}~${range[1]}턴입니다. **이 구간에서 일어난 일만** 처음부터 끝까지 누락 없이 시간순으로 요약하세요.
-**글자 수 상한: 공백 포함 ${limit}자.** 상한을 채우려고 늘려 쓰지 말고 필요한 만큼만 씁니다. 한국어로만 출력하세요.
-
-${reference}[채팅 내역 시작]
-${log}
-[채팅 내역 끝]`);
-    }
-
     const COMPRESS_SYSTEM = '너는 롤플레잉 장기기억 편집기다. 형식([제목]과 - 항목)과 시간 순서를 유지한다. 오래된 사소한 사건과 묘사부터 줄이거나 합치고, 관계 변화·약속·비밀과 누가 아는지·떡밥·확정 설정·고유명사는 남긴다. 시도·약속·완료, 사실·소문·거짓말의 구분을 바꾸지 않는다. 사건의 성격과 강도를 바꾸지 않고, 없던 내용을 만들지 않는다. 한국어로만, 본문만 출력한다.';
 
     function shrink(api, text, target) {
-        return callModel(api.provider, api.key, api.model, COMPRESS_SYSTEM,
+        return callModel(api, localStorage.getItem(LS.compress) || COMPRESS_SYSTEM,
             `아래 장기기억(${text.length}자)을 공백 포함 ${target}자 안팎으로 줄여 다시 출력하세요.\n\n${text}`);
     }
 
@@ -308,18 +287,33 @@ ${log}
     }
 
     const REQUEST_TIMEOUT_MS = 180000; // 3분
+    const RETRY_WAITS = [20, 40, 80]; // 초
+    const RETRYABLE = /\[(429|500|502|503|504)\]$|API 에러 \((429|500|502|503|504)\)/;
 
-    async function callModel(provider, apiKey, model, system, user) {
-        // 응답이 끊겨 팝업이 영원히 "요약 중"에 갇히지 않도록 전체 요청에 시간 제한을 둔다.
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
-        try {
-            return await callModelInner(provider, apiKey, model, system, user, ctrl.signal);
-        } catch (err) {
-            if (err && err.name === 'AbortError') throw new Error('응답 시간 초과(3분). 잠시 뒤 다시 시도해 주세요.');
-            throw err;
-        } finally {
-            clearTimeout(timer);
+    // 요청 한도(429)·서버 오류는 잠시 기다렸다가 세 번까지 다시 보낸다. api.signal로 중지할 수 있다.
+    async function callModel(api, system, user) {
+        for (let attempt = 0; ; attempt++) {
+            checkStop(api.signal);
+            // 응답이 끊겨 "요약 중"에 갇히지 않도록 요청마다 시간 제한을 둔다.
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+            const stop = () => ctrl.abort();
+            api.signal?.addEventListener('abort', stop);
+            try {
+                return await callModelInner(api.provider, api.key, api.model, system, user, ctrl.signal);
+            } catch (err) {
+                checkStop(api.signal);
+                if (err && err.name === 'AbortError') throw new Error('응답 시간 초과(3분). 잠시 뒤 다시 시도해 주세요.');
+                if (attempt >= RETRY_WAITS.length || !RETRYABLE.test(err.message)) throw err;
+                for (let left = RETRY_WAITS[attempt]; left > 0; left--) {
+                    checkStop(api.signal);
+                    api.onWait?.(`AI가 바빠서 ${left}초 뒤 다시 보냅니다… (${attempt + 1}/${RETRY_WAITS.length})`);
+                    await sleep(1000);
+                }
+            } finally {
+                clearTimeout(timer);
+                api.signal?.removeEventListener('abort', stop);
+            }
         }
     }
 
@@ -385,8 +379,7 @@ ${log}
         return text;
     }
 
-    // ------------------------------------------- 티팟 '요약 메모리'에 넣기
-    // 티팟의 요약 메모리는 '#1 (1~5턴)' 같은 칸의 목록이고, 칸마다 연필 → 입력칸 → 취소/저장이다.
+    // ------------------------------------------------ 티팟 '요약 메모리' 창
     const TEAPOT_MAX = 10000;
 
     async function waitFor(get, message, ms = 8000) {
@@ -399,50 +392,6 @@ ${log}
     }
 
     const memoryPanel = () => $('aside[aria-label="요약 메모리"]');
-    const panelButton = label => [...(memoryPanel()?.querySelectorAll('button') || [])].find(b => b.innerText.trim() === label);
-    const entryLabels = panel => [...panel.querySelectorAll('span')].filter(e => /^#\d+ \(/.test(e.textContent.trim()));
-
-    async function openMemoryPanel() {
-        if (!memoryPanel()) {
-            const menu = () => [...document.querySelectorAll('button')].find(b => b.innerText.trim() === '요약 메모리');
-            if (!menu()) $('button[aria-label="채팅 설정"]')?.click();
-            (await waitFor(menu, '티팟의 ‘요약 메모리’ 버튼을 찾지 못했습니다. 채팅 설정에서 직접 연 뒤 다시 눌러 주세요.')).click();
-        }
-        return waitFor(() => {
-            const p = memoryPanel();
-            return p && (entryLabels(p).length || p.innerText.includes('생성된 메모리가 없습니다')) ? p : null;
-        }, '티팟 요약 메모리를 불러오지 못했습니다.');
-    }
-
-    const noSlot = '티팟에 아직 메모리 칸이 없습니다. 대화가 더 쌓여 칸이 생긴 뒤에 해 주세요.';
-
-    // 칸의 구간(예: '#2 (11~20턴)')과 방의 전체 턴 수를 읽는다
-    async function readSlot(number) {
-        const panel = await openMemoryPanel();
-        const names = entryLabels(panel).map(e => e.textContent.trim());
-        if (!names.length) throw new Error(noSlot);
-        const name = names.find(n => n.startsWith('#' + number + ' ('));
-        if (!name) throw new Error('#' + number + ' 칸이 없습니다. 지금 있는 칸: ' + names.join(', '));
-        const range = name.match(/\((\d+)\s*~\s*(\d+)\s*턴\)/);
-        const total = panel.innerText.match(/Total:\s*(\d+)\s*턴/);
-        if (!range || !total) throw new Error('티팟 화면에서 턴 범위를 읽지 못했습니다.');
-        return { name, range: [Number(range[1]), Number(range[2])], total: Number(total[1]) };
-    }
-
-    async function openEntry(number) {
-        const panel = await openMemoryPanel();
-        if (panel.querySelector('textarea')) throw new Error('티팟에서 편집 중인 칸을 먼저 저장하거나 취소해 주세요.');
-        const labels = entryLabels(panel);
-        if (!labels.length) throw new Error(noSlot);
-        const label = labels.find(e => e.textContent.trim().startsWith('#' + number + ' ('));
-        if (!label) throw new Error('#' + number + ' 칸이 없습니다. 지금 있는 칸: ' + labels.map(e => e.textContent.trim()).join(', '));
-        let box = label;
-        while (box !== panel && !box.querySelector('svg.lucide-pencil')) box = box.parentElement;
-        if (box.querySelectorAll('svg.lucide-pencil').length !== 1) throw new Error('티팟 화면 구조가 바뀐 것 같습니다. ‘복사하고 저장’을 쓰세요.');
-        box.querySelector('svg.lucide-pencil').closest('button').click();
-        const area = await waitFor(() => memoryPanel()?.querySelector('textarea'), '티팟 편집 칸이 열리지 않았습니다.');
-        return { area, name: label.textContent.trim(), count: labels.length };
-    }
 
     // 티팟(React)이 값 변화를 알아차리게 원래 setter로 넣고 input 이벤트를 보낸다
     function fillEditor(area, text) {
@@ -450,34 +399,395 @@ ${log}
         area.dispatchEvent(new Event('input', { bubbles: true }));
     }
 
-    // 칸 하나를 text로 바꾸고 저장한다. 취소를 고르면 false.
-    async function insertIntoTeapot(roomId, number, text, range) {
-        const { area, name, count } = await openEntry(number);
-        const original = area.value;
-        const cancel = () => panelButton('취소')?.click();
-        if (range && !name.includes(`(${range[0]}~${range[1]}턴)`)) { cancel(); throw new Error(`칸의 구간이 달라졌습니다(지금 ${name}). 다시 정리해 주세요.`); }
-        if (original.trim() === text) { cancel(); return true; }
-        const room = loadRoom(roomId);
-        const slot = slotOf(room, number);
-        if (original.trim() && original.trim() !== slot.memory.trim()) {
-            const others = count > 1 ? '\n다른 칸 ' + (count - 1) + '개는 그대로 남습니다.' : '';
-            if (!confirm('티팟 ' + name + ' 칸의 ' + original.length + '자를 새 내용 ' + text.length + '자로 바꿉니다.\n원래 내용은 ‘지난 기록’에 보관합니다.' + others)) { cancel(); return false; }
-            room.slots[number] = { ...slot, original: { name, text: original, at: Date.now() } };
-            if (!saveRoom(roomId, room)) { cancel(); return false; }
+    // ------------------------------------------------ 장기기억: 설정·보관
+    // 크랙 자동 정리 확장의 기본값(한 번에 10턴, 최근 1턴 제외, 10턴마다 실행)에 맞췄다. 모두 서랍에서 바꾼다.
+    const LONG_DEFAULTS = { chunk: 10, exclude: 1, piece: 1500, ref: 3000, limit: 10000, interval: 10 };
+    const LONG_MIN = { chunk: 1, exclude: 0, piece: 200, ref: 0, limit: 1000, interval: 1 };
+
+    function longSettings() {
+        let saved = null;
+        try { saved = JSON.parse(localStorage.getItem(LS.long) || 'null'); } catch (_) {}
+        const out = {};
+        for (const k of Object.keys(LONG_DEFAULTS)) out[k] = readInt(saved?.[k], LONG_DEFAULTS[k], LONG_MIN[k]);
+        out.limit = Math.min(out.limit, TEAPOT_MAX);
+        return out;
+    }
+
+    // room.long = { text, upto(정리한 마지막 턴), written(티팟에 마지막으로 쓴 글), recordId(그때의 티팟 기록),
+    //               draft:{ text, upto }(아직 넣지 않은 결과), history, original(처음 덮기 전 티팟 글), auto }
+    function longOf(room) {
+        const long = { text: '', upto: null, written: '', recordId: null, draft: null, history: [], original: null, ...room.long };
+        long.auto = { on: false, nextCheck: 0, fails: 0, retryAt: 0, paused: false, error: '', lastRun: 0, ...room.long?.auto };
+        return long;
+    }
+    const loadLong = id => longOf(loadRoom(id));
+
+    // 바꿀 값만 덮어쓴다. 저장하지 못하면 false.
+    function updateLong(id, change) {
+        const room = loadRoom(id);
+        const long = longOf(room);
+        room.long = { ...long, ...(typeof change === 'function' ? change(long) : change) };
+        return saveRoom(id, room);
+    }
+    const updateAuto = (id, change) => updateLong(id, long => ({ auto: { ...long.auto, ...change } }));
+
+    const LONG_HISTORY = 5;
+    const withHistory = (long, text, label) => !text.trim() || long.history[0]?.text === text ? long.history
+        : [{ text, label, upto: long.upto, at: Date.now() }, ...long.history].slice(0, LONG_HISTORY);
+
+    // ------------------------------------------------ 장기기억: 요약
+    // 지금 대화의 마지막 턴 번호(화면에 올라와 있는 것 중)
+    function loadedLastTurn() {
+        let last = -1;
+        getScroller()?.querySelectorAll('[data-capture-speaker]').forEach(el => { const n = turnOf(el); if (n !== null && n > last) last = n; });
+        return last;
+    }
+
+    // 긴 방을 위로 올려 둔 상태일 수 있어, 맨 아래까지 불러온 뒤 마지막 턴을 읽는다
+    async function latestTurn(signal) {
+        const sc = getScroller();
+        if (!sc) throw new Error('채팅 영역을 찾지 못했습니다. 채팅방 화면에서 실행해 주세요.');
+        let last = -1, same = 0;
+        for (let i = 0; i < 400 && same < 4; i++) {
+            checkStop(signal);
+            if (sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 5) sc.scrollTop -= 60;
+            await sleep(30);
+            sc.scrollTop = sc.scrollHeight;
+            await sleep(220);
+            const now = loadedLastTurn();
+            same = now === last ? same + 1 : 0;
+            last = now;
         }
-        if (getRoomId() !== roomId) { cancel(); throw new Error('채팅방이 바뀌어 넣지 않았습니다.'); }
-        fillEditor(area, text);
-        await sleep(200);
-        const save = panelButton('저장');
-        if (area.value !== text || !save || save.disabled) { cancel(); throw new Error('티팟 편집 칸에 넣지 못했습니다.'); }
-        save.click();
-        await waitFor(() => !memoryPanel()?.querySelector('textarea'), '티팟 저장이 끝나지 않았습니다. 요약 메모리 칸을 확인해 주세요.', 15000);
-        await sleep(500);
-        const again = await openEntry(number);
-        const saved = again.area.value.trim();
-        cancel();
-        if (saved !== text) throw new Error('저장 뒤 티팟 칸의 내용이 다릅니다. 요약 메모리 칸을 확인해 주세요.');
-        return true;
+        if (last < 0) throw new Error('메시지의 턴 번호를 읽지 못했습니다. 티팟 화면 구조가 바뀐 것 같습니다.');
+        return last;
+    }
+
+    // from~to턴을 settings.chunk턴씩 요약해 base 뒤에 이어 붙인다. 한 묶음이 끝날 때마다 onPiece로 알린다.
+    async function buildLong(api, base, from, to, settings, onProgress, onPiece, onSkip) {
+        const msgs = await collectTurns(from, to, onProgress, api.signal);
+        const total = Math.ceil((to - from + 1) / settings.chunk);
+        let acc = base.trim();
+        for (let i = 0; i < total; i++) {
+            const a = from + i * settings.chunk, b = Math.min(to, a + settings.chunk - 1);
+            const label = total > 1 ? `[${i + 1}/${total}] ` : '';
+            const part = msgs.filter(m => m.turn >= a && m.turn <= b);
+            onProgress(`${label}${a}~${b}턴 AI가 정리하는 중…`);
+            const before = settings.ref ? acc.slice(-settings.ref) : '';
+            const reference = before ? `[기존 장기기억]은 참고용입니다. 그대로 보관되므로 옮겨 쓰거나 고쳐 쓰지 마세요. 거기 있던 떡밥이 이번에 풀렸으면 '해소'로 적습니다.
+
+[기존 장기기억 시작]
+${before}
+[기존 장기기억 끝]
+
+` : '';
+            const ask = () => callModel(api, getSystemPrompt(), `[초강력 지시사항]
+[채팅 내역]은 ${a}~${b}턴입니다. **이 구간에서 새로 일어난 일만** 처음부터 끝까지 누락 없이 시간순으로 요약하세요.
+**글자 수 상한: 공백 포함 ${settings.piece}자.** 상한을 채우려고 늘려 쓰지 말고 필요한 만큼만 씁니다. 한국어로만 출력하세요.
+
+${reference}[채팅 내역 시작]
+${toLog(part)}
+[채팅 내역 끝]`);
+            let piece = '';
+            try { piece = (await ask()).trim(); }
+            catch (err) {
+                if (!err.message.includes('안전 필터')) throw err;
+                onSkip(`${a}~${b}턴`); // 같은 묶음에서 계속 막히지 않게 건너뛴다
+            }
+            if (piece) acc = await fitToLimit(api, acc ? acc + '\n\n' + piece : piece, settings.limit, onProgress);
+            onPiece(acc, b);
+        }
+        return acc;
+    }
+
+    // ------------------------------------------------ 장기기억: 티팟 칸 읽기·쓰기
+    // '요약 메모리' 맨 위의 장기기억 블록. 머리줄에 'Long-Term Memory'와 보관함 버튼·연필 버튼이 있다.
+    function longHeader(panel) {
+        const archive = panel?.querySelector('button[aria-label="장기기억 보관함 열기"]');
+        let row = archive?.parentElement;
+        while (row && row !== panel && !row.textContent.includes('Long-Term Memory')) row = row.parentElement;
+        return row && row !== panel ? { archive, root: row.parentElement } : null;
+    }
+
+    // 티팟 화면이 들고 있는 장기기억 기록(번호 id). 직접 고친 것과 티팟이 새로 만든 것을 구분하는 데 쓴다.
+    function longRecordId(root) {
+        const key = Object.keys(root).find(k => k.startsWith('__reactFiber$'));
+        for (let f = key && root[key], i = 0; f && i < 30; i++, f = f.return) {
+            for (const fiber of [f, f.alternate]) {
+                for (let h = fiber?.memoizedState, j = 0; h && typeof h === 'object' && j < 200; j++, h = h.next) {
+                    const v = h.memoizedState;
+                    if (v && typeof v === 'object' && typeof v.summary === 'string' && 'last_message_index' in v && v.id != null) return String(v.id);
+                }
+            }
+        }
+        return null;
+    }
+
+    const gearButton = () => $('button[aria-label="채팅 설정"]');
+    const sidebarOpen = () => !!$('aside.right-0.translate-x-0');
+
+    // 창을 닫았다가 다시 열어 티팟이 장기기억을 새로 불러오게 한다(켜 둔 창은 옛 기록을 들고 있을 수 있다)
+    async function openMemoryFresh() {
+        if (!gearButton()) throw new Error('티팟의 ‘채팅 설정’ 버튼을 찾지 못했습니다.');
+        if (sidebarOpen()) { gearButton().click(); await sleep(450); }
+        gearButton().click();
+        await sleep(450);
+        const menu = await waitFor(() => [...document.querySelectorAll('button')].find(b => b.innerText.trim() === '요약 메모리'), '티팟의 ‘요약 메모리’ 버튼을 찾지 못했습니다.');
+        menu.click();
+        await sleep(600);
+        return waitFor(() => {
+            const panel = memoryPanel();
+            if (!panel || panel.querySelector('.animate-spin')) return null;
+            // 장기기억 칸이 없는 방은 다른 목록이나 '없습니다' 안내가 뜬 것으로 다 불러왔다고 본다
+            return longHeader(panel) || /#\d+ \(|생성된 메모리가 없습니다/.test(panel.textContent) ? panel : null;
+        }, '티팟 요약 메모리를 불러오지 못했습니다.', 12000);
+    }
+
+    const closeSidebar = () => { if (sidebarOpen()) gearButton()?.click(); };
+
+    const longButton = (root, label) => [...root.querySelectorAll('button')].find(b => b.innerText.trim() === label);
+
+    async function openLongEditor() {
+        const panel = await openMemoryFresh();
+        const block = longHeader(panel);
+        if (!block) return null; // 티팟이 아직 장기기억을 만들지 않은 방
+        if (panel.querySelector('textarea')) throw new Error('티팟에서 편집 중인 칸을 먼저 저장하거나 취소해 주세요.');
+        const recordId = longRecordId(block.root);
+        const pencil = block.archive.nextElementSibling?.closest('button');
+        if (!pencil) throw new Error('티팟 화면 구조가 바뀐 것 같습니다. ‘복사’를 써 주세요.');
+        pencil.click();
+        const area = await waitFor(() => block.root.querySelector('textarea'), '티팟 장기기억 편집 칸이 열리지 않았습니다.');
+        return { root: block.root, area, recordId };
+    }
+
+    // 장기기억 칸을 text로 바꾼다. decide(지금 글, 기록 id)가 false면 그대로 둔다.
+    // 돌려주는 status: 'none'(칸 없음) | 'kept'(쓰지 않음) | 'ok'
+    async function writeLong(roomId, text, decide) {
+        for (let attempt = 0; ; attempt++) {
+            const editor = await openLongEditor();
+            if (!editor) return { status: 'none' };
+            const { root, area, recordId } = editor;
+            const current = area.value.replace(/\r\n/g, '\n').trim();
+            const cancel = () => longButton(root, '취소')?.click();
+            if (current === text) { cancel(); return { status: 'ok', recordId, previous: current }; }
+            if (decide && !decide(current, recordId)) { cancel(); return { status: 'kept', recordId, previous: current }; }
+            if (getRoomId() !== roomId) { cancel(); throw new Error('채팅방이 바뀌어 넣지 않았습니다.'); }
+            fillEditor(area, text);
+            await sleep(200);
+            const save = longButton(root, '저장');
+            if (area.value !== text || !save || save.disabled) { cancel(); throw new Error('티팟 장기기억 칸에 넣지 못했습니다.'); }
+            save.click();
+            await waitFor(() => !root.isConnected || !root.querySelector('textarea'), '티팟 저장이 끝나지 않았습니다. 장기기억 칸을 확인해 주세요.', 15000);
+            await sleep(500);
+            // 다시 불러와 확인한다. 저장하는 사이에 티팟이 새 기록을 만들었으면 한 번 더 쓴다.
+            const again = await openLongEditor();
+            if (!again) throw new Error('저장 뒤 장기기억 칸을 다시 찾지 못했습니다.');
+            const saved = again.area.value.replace(/\r\n/g, '\n').trim();
+            longButton(again.root, '취소')?.click();
+            await sleep(150);
+            if (saved === text) return { status: 'ok', recordId: again.recordId, previous: current };
+            if (attempt >= 1) throw new Error('저장 뒤 티팟 장기기억의 내용이 다릅니다. 직접 확인해 주세요.');
+        }
+    }
+
+    // text를 원본으로 삼고 티팟에 쓴다. 덮어쓰는 티팟 글은 지난 기록에 남긴다.
+    function recordWrite(roomId, text, upto, result, label) {
+        return updateLong(roomId, long => {
+            const previous = result.previous || '';
+            const foreign = previous && previous !== text && previous !== long.written;
+            let history = long.history;
+            if (foreign) history = withHistory({ ...long, history }, previous, '덮기 전 티팟 글');
+            history = withHistory({ ...long, history, upto }, text, label);
+            return {
+                text, upto, draft: null, history,
+                written: result.status === 'ok' ? text : long.written,
+                recordId: result.status === 'ok' ? result.recordId : long.recordId,
+                original: long.original || (foreign ? { text: previous, at: Date.now() } : null),
+            };
+        });
+    }
+
+    // ------------------------------------------------ 장기기억: 자동
+    const TEAPOT_CYCLE = 20;  // 티팟이 장기기억을 새로 만드는 주기(턴)
+    const AFTER_RUN = 3;      // 쓰고 나서 몇 턴 뒤에 덮였는지 다시 본다
+    const AUTO_RETRY = [60000, 300000];
+    const QUIET_MS = 8000;
+    const nextCycleCheck = last => (Math.floor(Math.max(0, last - AFTER_RUN) / TEAPOT_CYCLE) + 1) * TEAPOT_CYCLE + AFTER_RUN;
+
+    let autoBusy = null; // 자동 작업 중이면 AbortController
+    let quietMark = '', quietSince = 0;
+
+    function apiFromStorage() {
+        const provider = localStorage.getItem(LS.provider) || 'vertex';
+        const key = (localStorage.getItem(provider === 'vertex' ? LS.vkey : LS.key) || '').trim();
+        return { provider, key, model: (localStorage.getItem(LS.model) || MODELS[0][0]).trim() };
+    }
+
+    // 답변이 만들어지는 중이거나 사용자가 무언가 하는 중이면 기다린다
+    function chatIsQuiet() {
+        const sc = getScroller();
+        if (!sc || document.visibilityState !== 'visible') return false;
+        const messages = sc.querySelectorAll('[data-capture-speaker]');
+        const newest = messages[messages.length - 1];
+        // 입력만 보내고 답변을 기다리는 중이면 화면이 멈춰 있어도 실행하지 않는다
+        if (newest?.getAttribute('data-capture-speaker') !== 'llm' || !newest.textContent.trim()) return false;
+        const mark = [location.pathname, loadedLastTurn(), messages.length, newest.textContent.length].join();
+        if (mark !== quietMark) { quietMark = mark; quietSince = Date.now(); return false; }
+        if (Date.now() - quietSince < QUIET_MS) return false;
+        if (sc.scrollTop + sc.clientHeight < sc.scrollHeight - 200) return false; // 위를 읽는 중
+        return !userBusy();
+    }
+
+    function userBusy() {
+        if ($('.tpn-back') || sidebarOpen() || $('[role="dialog"]:not(.tpn)[data-state="open"]')) return true;
+        return [...document.querySelectorAll('textarea,[contenteditable="true"]')]
+            .some(a => !a.closest('aside') && (a.value ?? a.textContent).trim());
+    }
+
+    const backlogMax = settings => Math.max(30, settings.interval * 3);
+
+    // 티팟에서 직접 고친 글을 새 원본으로 삼는다
+    function adopt(roomId, text) {
+        updateLong(roomId, l => ({ text, written: text, history: withHistory(l, text, '티팟에서 직접 고친 글') }));
+        showToast('티팟에서 고친 장기기억을 새 원본으로 삼았습니다.');
+    }
+
+    // 같은 기록인데 글이 바뀌었으면 사용자가 직접 고친 것
+    const editedByUser = (long, current, recordId) => !!long.written && !!recordId && recordId === long.recordId && current !== long.written;
+
+    // 지금 할 일: 'summarize'(새 턴 요약) | 'check'(티팟이 덮었는지 확인) | ''
+    function autoJob(long, last, settings) {
+        if (long.upto === null || !long.text) return '';
+        const waiting = last - Math.max(1, settings.exclude) - long.upto;
+        if (waiting >= settings.interval && waiting <= backlogMax(settings)) return 'summarize';
+        return last >= long.auto.nextCheck ? 'check' : '';
+    }
+
+    function workPill(text) {
+        let pill = $('#tpn-pill');
+        if (!text) { pill?.remove(); return; }
+        if (!pill) {
+            pill = document.createElement('div');
+            pill.id = 'tpn-pill';
+            pill.innerHTML = '<span class="tpn-spin"></span><span></span><button type="button">중지</button>';
+            pill.querySelector('button').onclick = () => autoBusy?.abort();
+            document.body.appendChild(pill);
+        }
+        pill.children[1].textContent = '장기기억 자동 정리 · ' + text;
+    }
+
+    async function runAuto(roomId, job, last) {
+        const settings = longSettings();
+        const ctrl = new AbortController();
+        autoBusy = ctrl;
+        let opened = false;
+        const skipped = [];
+        try {
+            let long = loadLong(roomId);
+            if (job === 'summarize') {
+                // AI를 부르기 전에 티팟 칸을 읽어, 직접 고친 글이 있으면 거기에 이어 붙인다
+                if (long.written && long.text === long.written) {
+                    workPill('티팟 장기기억 확인 중…');
+                    opened = true;
+                    const editor = await openLongEditor();
+                    if (editor) {
+                        const current = editor.area.value.replace(/\r\n/g, '\n').trim();
+                        longButton(editor.root, '취소')?.click();
+                        if (current && editedByUser(long, current, editor.recordId)) { adopt(roomId, current); long = loadLong(roomId); }
+                    }
+                    closeSidebar();
+                    opened = false;
+                }
+                const api = apiFromStorage();
+                if (!api.key) throw new Error('API 키가 없습니다. 서랍의 ‘AI 연결’에 넣어 주세요.');
+                api.signal = ctrl.signal;
+                api.onWait = workPill;
+                const target = last - Math.max(1, settings.exclude);
+                workPill(`${long.upto + 1}~${target}턴 정리하는 중…`);
+                const text = await buildLong(api, long.text, long.upto + 1, target, settings, workPill, (acc, upto) => {
+                    if (acc.length > TEAPOT_MAX) throw new Error(`정리한 글이 ${acc.length}자로 티팟 칸(${TEAPOT_MAX}자)을 넘습니다. 수동으로 줄여 주세요.`);
+                    const before = loadLong(roomId);
+                    if (!updateLong(roomId, { text: acc, upto, history: withHistory({ ...before, upto }, acc, '자동') })) throw new Error('브라우저 저장 공간이 가득 찼습니다.');
+                }, range => skipped.push(range));
+                long = loadLong(roomId);
+                if (long.text !== text) throw new Error('보관하지 못했습니다.');
+            }
+            checkStop(ctrl.signal);
+            if (getRoomId() !== roomId) throw new Error(STOPPED);
+            if (!chatIsQuiet()) {
+                updateAuto(roomId, { fails: 0, retryAt: 0, nextCheck: 0, error: '' }); // 요약은 보관됨. 한가할 때 저장한다
+                return;
+            }
+            workPill('티팟 장기기억 확인 중…');
+            opened = true;
+            let edited = null;
+            let result = await writeLong(roomId, long.text, (current, recordId) => {
+                if (!current || !editedByUser(long, current, recordId)) return true;
+                edited = current;
+                return false;
+            });
+            if (edited !== null) {
+                // 아직 못 넣은 새 요약이 있으면 고친 글 뒤에 붙여 넣는다
+                const added = long.text !== long.written && long.text.startsWith(long.written) ? long.text.slice(long.written.length) : '';
+                const merged = edited + added;
+                if (added && merged.length <= TEAPOT_MAX) {
+                    updateLong(roomId, { text: merged });
+                    long = loadLong(roomId);
+                    result = await writeLong(roomId, merged);
+                } else {
+                    adopt(roomId, edited);
+                    result = { status: 'kept' };
+                }
+            }
+            if (result.status === 'ok') {
+                const rewrote = result.previous !== long.text;
+                if (!recordWrite(roomId, long.text, long.upto, result, '자동')) throw new Error('브라우저 저장 공간이 가득 찼습니다.');
+                if (rewrote) showToast('티팟 장기기억을 자동으로 저장했습니다.');
+            }
+            updateAuto(roomId, {
+                fails: 0, retryAt: 0, lastRun: Date.now(),
+                error: [result.status === 'none' ? '티팟에 장기기억 칸이 아직 없어 보관만 했습니다.' : '', skipped.length ? `AI 안전 필터로 건너뛴 턴: ${skipped.join(', ')}` : ''].filter(Boolean).join('\n'),
+                nextCheck: job === 'summarize' ? Math.min(last + AFTER_RUN, nextCycleCheck(last)) : nextCycleCheck(last),
+            });
+        } catch (err) {
+            if (err.message === STOPPED) {
+                updateAuto(roomId, { retryAt: Date.now() + AUTO_RETRY[1], error: '중지했습니다. 5분 뒤 다시 확인합니다.' });
+            } else {
+                const fails = loadLong(roomId).auto.fails + 1;
+                updateAuto(roomId, { fails, paused: fails >= 3, retryAt: Date.now() + AUTO_RETRY[Math.min(fails, 2) - 1], error: err.message });
+                showToast(fails >= 3 ? '장기기억 자동 정리를 멈췄습니다. 서랍에서 확인해 주세요.' : '장기기억 자동 정리 실패. 잠시 뒤 다시 합니다.');
+            }
+        } finally {
+            if (opened) closeSidebar();
+            workPill('');
+            autoBusy = null;
+        }
+    }
+
+    async function autoTick() {
+        if (autoBusy || !isChatPage()) return;
+        const roomId = getRoomId();
+        const { auto, draft } = loadLong(roomId);
+        if (!auto.on || auto.paused || draft || auto.retryAt > Date.now()) return;
+        if (!chatIsQuiet()) return;
+        // 같은 방을 여러 탭에 열어도 한 번만 돌게 한다
+        await navigator.locks.request('tpn-long-' + roomId, { ifAvailable: true }, async lock => {
+            if (!lock || autoBusy) return;
+            const long = loadLong(roomId);
+            const last = loadedLastTurn();
+            if (long.upto !== null && last >= 0 && last < long.upto) {
+                const error = `화면의 마지막 턴(${last})이 정리한 턴(${long.upto})보다 앞입니다. 대화를 지웠다면 수동으로 처음부터 다시 정리해 주세요.`;
+                if (long.auto.error !== error) updateAuto(roomId, { error });
+                return;
+            }
+            const settings = longSettings();
+            const waiting = long.upto === null ? 0 : last - Math.max(1, settings.exclude) - long.upto;
+            if (waiting > backlogMax(settings)) {
+                const error = `밀린 턴이 ${waiting}턴이라 자동으로 부르지 않았습니다. ‘정리하기’ → ‘티팟에 넣기’를 해 주세요.`;
+                if (long.auto.error !== error) { updateAuto(roomId, { error }); showToast('장기기억: 밀린 턴이 많아 수동 정리가 필요합니다.'); }
+            }
+            const job = autoJob(long, last, settings);
+            if (job) await runAuto(roomId, job, last);
+        });
     }
 
     // ------------------------------------------------------------- UI
@@ -491,7 +801,7 @@ ${log}
  position:absolute;top:0;right:0;bottom:0;width:440px;max-width:100vw;display:flex;flex-direction:column;background:var(--bg);color:var(--ink);border-left:1px solid var(--line);box-shadow:-12px 0 36px rgba(0,0,0,.16);font-size:13px;line-height:1.5;animation:tpn-in .18s ease-out}
 html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f;--line:#33383a;--field:#232625;--accent:#00c774;--on:#062416;--warn:#f08a72;color-scheme:dark}
 @keyframes tpn-in{from{transform:translateX(24px);opacity:0}to{transform:none;opacity:1}}
-@media(prefers-reduced-motion:reduce){.tpn{animation:none}}
+@media(prefers-reduced-motion:reduce){.tpn{animation:none}.tpn .spin{animation-duration:2.4s}}
 .tpn *{box-sizing:border-box}
 .tpn header{display:flex;align-items:baseline;gap:8px;padding:18px 20px 12px;border-bottom:1px solid var(--line)}
 .tpn header h2{margin:0;font-size:17px;font-weight:700;letter-spacing:-.01em}
@@ -516,11 +826,23 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
 .tpn li{display:flex;align-items:center;gap:8px;padding:7px 0;border-top:1px dashed var(--line)}
 .tpn li span{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--sub);font-size:12px}
 .tpn .link{border:0;background:none;color:var(--accent);font-family:inherit;font-size:12px;font-weight:600;cursor:pointer;padding:2px 0}
+.tpn button:disabled{opacity:.45;cursor:default}
+.tpn .work{display:flex;align-items:center;gap:10px;padding:10px 20px;border-top:1px solid var(--line);background:var(--field)}
+.tpn .work[hidden]{display:none}
+.tpn .spin{flex:none;width:16px;height:16px;border-radius:50%;border:2px solid var(--line);border-top-color:var(--accent);animation:tpn-spin .8s linear infinite}
+@keyframes tpn-spin{to{transform:rotate(360deg)}}
+.tpn .work-text{flex:1;min-width:0;font-size:12px}
+.tpn .work-time{flex:none;color:var(--sub);font-size:12px;font-variant-numeric:tabular-nums}
 .tpn footer{display:flex;gap:8px;padding:14px 20px;border-top:1px solid var(--line)}
 .tpn footer button{flex:1;height:40px;border-radius:6px;border:1px solid var(--accent);font-family:inherit;font-size:14px;font-weight:600;cursor:pointer}
 .tpn .primary{background:var(--accent);color:var(--on)}
 .tpn .ghost{background:transparent;color:var(--accent)}
 .tpn footer button:disabled{opacity:.45;cursor:default}
+.tpn [hidden]{display:none!important}
+.tpn .check{display:flex;align-items:center;gap:8px;color:var(--ink);font-size:13px;margin-top:8px;cursor:pointer}
+#tpn-pill{position:fixed;left:50%;bottom:96px;transform:translateX(-50%);z-index:2147483500;display:flex;align-items:center;gap:10px;padding:8px 14px;border-radius:999px;background:#1a1a1a;color:#fff;font-size:12px;box-shadow:0 4px 20px rgba(0,0,0,.25);white-space:nowrap;max-width:94vw;overflow:hidden}
+#tpn-pill .tpn-spin{flex:none;width:12px;height:12px;border-radius:50%;border:2px solid rgba(255,255,255,.25);border-top-color:#00c774;animation:tpn-spin .8s linear infinite}
+#tpn-pill button{border:0;background:none;color:#7ee8b6;font-family:inherit;font-size:12px;font-weight:700;cursor:pointer;padding:0}
 `;
 
     const MODELS = [
@@ -560,19 +882,38 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
   <header><h2>장기기억 요약</h2><small>v${VERSION}</small><button type="button" data-id="close" aria-label="닫기">×</button></header>
   <main>
     <section>
-      <h3>정리할 칸 <span class="sub" data-id="state"></span></h3>
-      <div class="grid">
-        <label>티팟 칸 번호<input type="number" min="1" value="1" data-id="slot"></label>
-        <label>글자 수 상한<input type="number" min="500" data-id="limit"></label>
-      </div>
-      <p class="note">티팟 요약 메모리의 #1, #2… 번호입니다. 그 칸의 턴 구간만 정리합니다.</p>
+      <h3>장기 기억 <span class="sub" data-id="lstate"></span></h3>
+      <textarea rows="12" data-id="ltext" placeholder="‘정리하기’를 누르면 처음부터(또는 지난번 다음 턴부터) 정리합니다."></textarea>
+      <div class="sub" data-id="lcount"></div>
+      <p class="note" data-id="lnote"></p>
     </section>
     <section>
-      <h3>새 요약 <span class="sub" data-id="count"></span></h3>
-      <textarea rows="12" data-id="result" placeholder="‘정리하기’를 누르면 여기에 나옵니다."></textarea>
-      <p class="note" data-id="note"></p>
+      <h3>수동 정리</h3>
+      <div class="grid">
+        <label>시작 턴<input type="number" min="0" placeholder="자동" data-id="lfrom"></label>
+        <label>끝 턴<input type="number" min="0" placeholder="자동" data-id="lto"></label>
+      </div>
+      <label class="check"><input type="checkbox" data-id="lfresh">보관한 요약을 버리고 처음부터 다시</label>
+      <p class="note">비워 두면 지난번에 정리한 다음 턴부터 최신 턴까지 합니다.</p>
     </section>
-    <details><summary>지난 기록</summary><ul data-id="history"></ul></details>
+    <section>
+      <h3>자동 정리 <span class="sub" data-id="astate"></span></h3>
+      <label class="check"><input type="checkbox" data-id="aon">이 채팅방에서 자동으로 정리하고 티팟에 저장</label>
+      <p class="note" data-id="anote"></p>
+    </section>
+    <details><summary>요약 설정</summary>
+      <div class="grid">
+        <label>한 번에 읽는 턴 수<input type="number" min="1" data-set="chunk"></label>
+        <label>최근 제외 턴 수<input type="number" min="0" data-set="exclude"></label>
+        <label>한 번 요약 글자 수<input type="number" min="200" step="100" data-set="piece"></label>
+        <label>참고할 앞 요약 글자 수<input type="number" min="0" step="500" data-set="ref"></label>
+        <label>전체 글자 수 상한<input type="number" min="1000" max="10000" step="500" data-set="limit"></label>
+        <label>자동 실행 주기(턴)<input type="number" min="1" data-set="interval"></label>
+      </div>
+      <p class="note">1턴 = 내 입력 1번 + 답변 1번. 전체 상한을 넘으면 오래된 쪽부터 압축합니다. 자동은 재생성에 대비해 마지막 1턴 이상을 항상 제외합니다. 설정은 모든 채팅방에 적용됩니다.</p>
+      <button type="button" class="link" data-id="lsetReset">기본값으로 되돌리기</button>
+    </details>
+    <details><summary>지난 기록</summary><ul data-id="lhistory"></ul></details>
     <details class="stack" data-id="apiBox"><summary>AI 연결</summary>
       <label>API<select data-id="provider"><option value="vertex">Vertex (Express 키)</option><option value="aistudio">AI Studio</option></select></label>
       <label>API 키<input type="password" autocomplete="off" data-id="key"></label>
@@ -581,42 +922,61 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
       <p class="note">입력하면 바로 저장되고, 모든 채팅방에 똑같이 적용됩니다.</p>
     </details>
     <details><summary>정리 규칙(프롬프트)</summary>
-      <textarea rows="10" data-id="prompt"></textarea>
+      <label>요약 지침<textarea rows="10" data-id="prompt"></textarea></label>
       <button type="button" class="link" data-id="promptReset">기본값으로 되돌리기</button>
+      <label>압축 지침 (상한을 넘었을 때)<textarea rows="5" data-id="cprompt"></textarea></label>
+      <button type="button" class="link" data-id="cpromptReset">기본값으로 되돌리기</button>
     </details>
   </main>
+  <div class="work" data-id="work" role="status" hidden><span class="spin"></span><span class="work-text" data-id="workText"></span><span class="work-time" data-id="workTime"></span><button type="button" class="link" data-id="stop">중지</button></div>
   <footer>
-    <button type="button" class="ghost" data-id="run">정리하기</button>
-    <button type="button" class="ghost" data-id="copy">복사하고 저장</button>
-    <button type="button" class="primary" data-id="insert">티팟에 넣기</button>
+    <button type="button" class="ghost" data-id="lrun">정리하기</button>
+    <button type="button" class="ghost" data-id="lcopy">복사</button>
+    <button type="button" class="primary" data-id="linsert">티팟에 넣기</button>
   </footer>
 </aside>`;
         document.body.appendChild(back);
 
         const el = id => back.querySelector(`[data-id="${id}"]`);
-        const result = el('result'), note = el('note'), run = el('run'), slotInput = el('slot');
-        let pending = null; // 지금 결과가 어느 칸·구간의 것인지
-        let unsaved = false;
+        const lresult = el('ltext'), lnote = el('lnote');
+        let ldirty = false; // 보관본과 다르게 입력칸을 고쳤는지
         let busy = false;
 
-        el('limit').value = localStorage.getItem(LS.limit) || '10000';
         el('provider').value = savedProvider;
         el('key').value = keys[savedProvider];
         el('model').value = localStorage.getItem(LS.model) || MODELS[0][0];
         el('prompt').value = getSystemPrompt();
         el('apiBox').open = !keys[savedProvider];
 
-        const limitNow = () => readInt(el('limit').value, 10000, 500);
-        const slotNow = () => readInt(slotInput.value, 1, 1);
+        const setLong = (text, warn) => { lnote.textContent = text; lnote.classList.toggle('over', !!warn); };
 
-        const updateCounts = () => {
-            const n = result.value.length, label = el('count');
-            label.textContent = n ? `${n.toLocaleString()} / ${limitNow().toLocaleString()}자` : '';
-            label.classList.toggle('over', n > limitNow());
-        };
-
-        const setNote = (text, warn) => { note.textContent = text; note.classList.toggle('over', !!warn); };
-        const spanText = range => range ? `${range[0]}~${range[1]}턴` : '';
+        // 작동 중 표시: 돌아가는 원 + 지금 하는 일 + 지난 시간. 끝나거나 멈추면 사라진다.
+        let stopper = null, ticking = 0;
+        const progress = text => { el('workText').textContent = text; };
+        const lock = on => { busy = on; ['lrun', 'lcopy', 'linsert', 'lfrom', 'lto', 'lfresh', 'aon'].forEach(id => { el(id).disabled = on; }); };
+        function startWork(canStop) {
+            stopper = new AbortController();
+            const since = Date.now();
+            const tick = () => {
+                const sec = Math.floor((Date.now() - since) / 1000);
+                el('workTime').textContent = Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+            };
+            setLong('');
+            progress('');
+            el('stop').hidden = !canStop;
+            el('stop').disabled = false;
+            el('work').hidden = false;
+            tick();
+            ticking = setInterval(tick, 500);
+            lock(true);
+        }
+        function endWork() {
+            clearInterval(ticking);
+            el('work').hidden = true;
+            lock(false);
+            renderLong();
+        }
+        el('stop').onclick = () => { stopper?.abort(); el('stop').disabled = true; progress('중지하는 중…'); };
 
         function addRow(list, text, label, onClick) {
             const li = document.createElement('li');
@@ -629,36 +989,6 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
             btn.onclick = onClick;
             li.append(info, btn);
             list.appendChild(li);
-        }
-
-        function renderSlot() {
-            const number = slotNow();
-            const room = loadRoom(roomId);
-            const slot = slotOf(room, number);
-            el('state').textContent = pending?.slot === number ? spanText(pending.range) : slot.memory ? `저장함 ${spanText(slot.range)}` : '';
-            const list = el('history');
-            list.textContent = '';
-            slot.history.forEach(h => {
-                const when = new Date(h.savedAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-                addRow(list, `${when} · ${h.memory.length.toLocaleString()}자 · ${h.memory.replace(/\s+/g, ' ').slice(0, 60)}`, '불러오기', () => {
-                    if (busy) return;
-                    pending = { slot: number, range: h.range };
-                    unsaved = true;
-                    result.value = h.memory;
-                    setNote(`#${number} 칸의 이전 결과를 불러왔습니다. ‘티팟에 넣기’를 눌러야 티팟에 반영됩니다.`);
-                    updateCounts();
-                    renderSlot();
-                });
-            });
-            for (const original of [slot.original, room.replaced?.name.startsWith('#' + number + ' ') ? room.replaced : null]) {
-                if (!original) continue;
-                addRow(list, `넣기 전 티팟 원본 ${original.name} · ${new Date(original.at).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })} · ${original.text.length.toLocaleString()}자`, '복사', async () => {
-                    await navigator.clipboard.writeText(original.text);
-                    showToast('원본을 복사했습니다.');
-                });
-            }
-            if (!list.children.length) list.innerHTML = `<li><span>저장한 결과가 칸마다 최근 ${HISTORY_MAX}개까지 남습니다.</span></li>`;
-            updateCounts();
         }
 
         let curProvider = savedProvider;
@@ -687,131 +1017,224 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
         });
         el('promptReset').onclick = () => { localStorage.removeItem(LS.prompt); el('prompt').value = DEFAULT_PROMPT; };
 
-        // 한도는 바꾸는 즉시 저장
-        el('limit').addEventListener('input', () => {
-            if (el('limit').value !== '') localStorage.setItem(LS.limit, el('limit').value);
-            updateCounts();
-        });
-        slotInput.addEventListener('input', renderSlot);
-        result.addEventListener('input', () => { unsaved = !!result.value.trim(); updateCounts(); });
-
         const close = () => {
             if (busy) return;
-            if (unsaved && !confirm('아직 저장하지 않은 결과가 있습니다. 닫을까요?')) return;
+            if (ldirty && !confirm('고친 글을 아직 티팟에 넣지 않았습니다. 닫을까요?')) return;
             back.remove();
         };
         el('close').onclick = close;
         back.addEventListener('mousedown', e => { if (e.target === back && !busy) close(); });
 
-        const keep = text => {
-            const number = pending ? pending.slot : slotNow();
-            if (!commitSlot(roomId, number, text, pending?.range || null)) return false;
-            unsaved = false;
-            renderSlot();
-            return true;
+        function apiNow() {
+            const api = { provider: el('provider').value, key: el('key').value.trim(), model: model.value.trim() };
+            if (api.key && api.model) return api;
+            el('apiBox').open = true;
+            setLong('‘AI 연결’에 API 키와 모델을 입력해 주세요.', true);
+            return null;
+        }
+
+        // ---------------------------------------------------- 장기 기억
+        const when = at => new Date(at).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+        const longCount = () => {
+            const n = lresult.value.length, limit = longSettings().limit;
+            el('lcount').textContent = n ? `${n.toLocaleString()} / ${limit.toLocaleString()}자` : '';
+            el('lcount').classList.toggle('over', n > limit);
         };
 
-        // 결과가 만들어진 칸과 번호 칸이 다르면 멈춘다
-        const wrongSlot = () => {
-            if (!pending || pending.slot === slotNow()) return false;
-            setNote(`지금 결과는 #${pending.slot} 칸(${spanText(pending.range)}) 것입니다. 번호를 ${pending.slot}로 돌리거나 다시 정리해 주세요.`, true);
-            return true;
+        // 보관 상태를 화면에 반영한다. fill이면 입력칸도 보관본으로 바꾼다.
+        function renderLong(fill = true) {
+            const long = loadLong(roomId);
+            const shown = long.draft || long;
+            if (fill && !ldirty) lresult.value = shown.text;
+            el('lstate').textContent = long.draft ? `아직 안 넣음 · ${long.draft.upto}턴까지`
+                : long.upto === null ? '' : `${long.upto}턴까지 · ${long.written === long.text ? '티팟에 저장함' : '티팟에 아직 안 들어감'}`;
+            const a = long.auto;
+            el('aon').checked = a.on;
+            el('astate').textContent = !a.on ? '꺼짐' : a.paused ? '멈춤' : '켜짐';
+            const settings = longSettings();
+            el('anote').textContent = [
+                !a.on ? '켜면 누르지 않아도 AI를 부르고(내 키 사용량) 티팟 장기기억을 바꿉니다. 수동 정리를 한 번 해야 켤 수 있습니다.'
+                    : a.paused ? '멈췄습니다. 껐다가 다시 켜면 이어서 합니다.'
+                        : `새 턴이 ${settings.interval}턴 쌓이면 정리합니다. 이 채팅방 탭이 열려 있을 때만 돌고, 저장할 때 요약 메모리 창이 잠깐 열립니다.`,
+                a.on && long.draft ? '아직 넣지 않은 결과가 있어 기다리는 중입니다. ‘티팟에 넣기’를 눌러 주세요.' : '',
+                a.error, a.lastRun ? `마지막 확인 ${when(a.lastRun)}` : '',
+            ].filter(Boolean).join('\n');
+
+            const list = el('lhistory');
+            list.textContent = '';
+            const rows = [...long.history];
+            if (long.original) rows.push({ text: long.original.text, at: long.original.at, label: '처음 덮기 전 티팟 원본' });
+            rows.forEach(h => addRow(list, `${when(h.at)} · ${h.label} · ${h.text.length.toLocaleString()}자 · ${h.text.replace(/\s+/g, ' ').slice(0, 40)}`, '불러오기', () => {
+                if (busy) return;
+                lresult.value = h.text;
+                ldirty = true;
+                longCount();
+                setLong('이전 글을 불러왔습니다. ‘티팟에 넣기’를 눌러야 반영됩니다.');
+                lresult.scrollIntoView({ block: 'center' });
+            }));
+            if (!rows.length) list.innerHTML = '<li><span>저장하거나 덮어쓴 글이 여기에 남습니다.</span></li>';
+            longCount();
+        }
+
+        lresult.addEventListener('input', () => {
+            longCount();
+            const long = loadLong(roomId);
+            if (long.draft) updateLong(roomId, { draft: { ...long.draft, text: lresult.value } });
+            else ldirty = true;
+        });
+
+        back.querySelectorAll('[data-set]').forEach(input => {
+            const key = input.getAttribute('data-set');
+            input.value = longSettings()[key];
+            input.addEventListener('input', () => {
+                if (input.value === '') return;
+                localStorage.setItem(LS.long, JSON.stringify({ ...longSettings(), [key]: input.value }));
+                renderLong(false);
+            });
+            input.addEventListener('change', () => { input.value = longSettings()[key]; });
+        });
+        el('lsetReset').onclick = () => {
+            localStorage.removeItem(LS.long);
+            back.querySelectorAll('[data-set]').forEach(i => { i.value = LONG_DEFAULTS[i.getAttribute('data-set')]; });
+            renderLong(false);
         };
 
-        const lock = on => { busy = on; run.disabled = slotInput.disabled = el('copy').disabled = el('insert').disabled = on; };
+        el('cprompt').value = localStorage.getItem(LS.compress) || COMPRESS_SYSTEM;
+        el('cprompt').addEventListener('change', () => {
+            const v = el('cprompt').value.trim();
+            if (v && v !== COMPRESS_SYSTEM) localStorage.setItem(LS.compress, v);
+            else localStorage.removeItem(LS.compress);
+        });
+        el('cpromptReset').onclick = () => { localStorage.removeItem(LS.compress); el('cprompt').value = COMPRESS_SYSTEM; };
 
-        el('insert').onclick = async () => {
-            const text = result.value.replace(/\r\n/g, '\n').trim();
-            if (!text) return setNote('넣을 내용이 없습니다. 먼저 ‘정리하기’를 눌러 주세요.', true);
-            if (text.length > TEAPOT_MAX) return setNote(`${text.length}자라 티팟 칸(${TEAPOT_MAX}자)에 들어가지 않습니다. 줄여 주세요.`, true);
-            if (getRoomId() !== roomId) return setNote('다른 채팅방으로 이동했습니다. 닫고 다시 열어 주세요.', true);
-            if (wrongSlot()) return;
-            const number = slotNow();
-            lock(true);
-            setNote('티팟 요약 메모리에 넣는 중…');
+        el('aon').onchange = () => {
+            const long = loadLong(roomId);
+            if (el('aon').checked) {
+                if (long.upto === null || !long.text) {
+                    el('aon').checked = false;
+                    return setLong('먼저 ‘정리하기’ → ‘티팟에 넣기’를 한 번 해 주세요. 그 뒤의 턴부터 자동으로 이어 붙입니다.', true);
+                }
+                if (!el('key').value.trim()) { el('aon').checked = false; el('apiBox').open = true; return setLong('‘AI 연결’에 API 키를 넣어 주세요.', true); }
+                updateAuto(roomId, { on: true, paused: false, fails: 0, retryAt: 0, error: '', nextCheck: 0 });
+                setLong('자동 정리를 켰습니다. 서랍을 닫으면 대화가 멈춰 있을 때 실행합니다.');
+            } else {
+                updateAuto(roomId, { on: false, error: '' });
+                autoBusy?.abort();
+            }
+            renderLong(false);
+            ensureButton();
+        };
+
+        const roomGone = () => getRoomId() !== roomId && (setLong('다른 채팅방으로 이동했습니다. 닫고 다시 열어 주세요.', true), true);
+
+        el('lrun').onclick = async () => {
+            const api = apiNow();
+            if (!api) return;
+            if (roomGone()) return;
+            if (autoBusy) return setLong('자동 정리가 돌고 있습니다. 끝난 뒤 눌러 주세요.', true);
+            if (ldirty && !confirm('입력칸의 고친 글은 버리고 보관본에 이어서 정리합니다. 계속할까요?')) return;
+            const settings = longSettings();
+            const fresh = el('lfresh').checked;
+            const long = loadLong(roomId);
+            const base = fresh ? null : long.draft || (long.upto === null ? null : long);
+            const asked = readInt(el('lfrom').value, -1), askedTo = readInt(el('lto').value, -1);
+
+            startWork(true);
+            api.signal = stopper.signal;
+            api.onWait = progress;
+            let done = null;
+            const skipped = [];
             try {
-                if (!await insertIntoTeapot(roomId, number, text, pending?.range)) setNote('넣지 않았습니다.');
-                else if (keep(text)) {
-                    setNote(`티팟 #${number} 칸에 저장했습니다.`);
-                    showToast('티팟에 저장했습니다.');
+                progress('마지막 턴을 확인하는 중…');
+                const last = await latestTurn(api.signal);
+                const from = asked >= 0 ? asked : base ? base.upto + 1 : 0;
+                const to = askedTo >= 0 ? Math.min(askedTo, last) : last - settings.exclude;
+                if (from > to) { setLong(`새로 정리할 턴이 없습니다. 지금 ${last}턴${base ? `, ${base.upto}턴까지 정리함` : ''}.`); return; }
+                const calls = Math.ceil((to - from + 1) / settings.chunk);
+                const overlap = base && from <= base.upto ? `\n주의: ${base.upto}턴까지는 이미 정리돼 있어 겹쳐 들어갑니다.` : '';
+                if (!confirm(`${from}~${to}턴을 ${settings.chunk}턴씩 정리합니다.\nAI를 ${calls}번 이상 부릅니다(내 키 사용량).\n티팟에는 아직 넣지 않습니다.${overlap}\n계속할까요?`)) { setLong('시작하지 않았습니다.'); return; }
+                ldirty = false;
+                await buildLong(api, base?.text || '', from, to, settings, progress, (acc, upto) => {
+                    const reached = Math.max(upto, base?.upto ?? upto);
+                    if (!updateLong(roomId, { draft: { text: acc, upto: reached } })) throw new Error('브라우저 저장 공간이 가득 찼습니다.');
+                    done = reached;
+                    el('lfresh').checked = false;
+                    lresult.value = acc;
+                    longCount();
+                }, range => skipped.push(range));
+                setLong(`${done}턴까지 정리했습니다. 확인한 뒤 ‘티팟에 넣기’를 누르세요.${skipped.length ? `\nAI 안전 필터로 건너뛴 턴: ${skipped.join(', ')}` : ''}`, skipped.length > 0);
+            } catch (err) {
+                const stopped = err.message === STOPPED;
+                setLong(`${stopped ? STOPPED : '오류: ' + err.message}${done !== null ? `\n${done}턴까지는 보관했습니다. 다시 누르면 이어서 합니다.` : ''}`, !stopped);
+            } finally {
+                const text = lnote.textContent, warn = lnote.classList.contains('over');
+                endWork();
+                setLong(text, warn);
+            }
+        };
+
+        el('lcopy').onclick = async () => {
+            const text = lresult.value.trim();
+            if (!text) return setLong('복사할 내용이 없습니다.', true);
+            try { await navigator.clipboard.writeText(text); }
+            catch (_) { lresult.select(); document.execCommand('copy'); }
+            showToast('복사했습니다.');
+        };
+
+        el('linsert').onclick = async () => {
+            const text = lresult.value.replace(/\r\n/g, '\n').trim();
+            if (!text) return setLong('넣을 내용이 없습니다. 먼저 ‘정리하기’를 눌러 주세요.', true);
+            if (text.length > TEAPOT_MAX) return setLong(`${text.length}자라 티팟 칸(${TEAPOT_MAX}자)에 들어가지 않습니다. 줄여 주세요.`, true);
+            if (roomGone()) return;
+            if (autoBusy) return setLong('자동 정리가 돌고 있습니다. 끝난 뒤 눌러 주세요.', true);
+            const long = loadLong(roomId);
+            let upto = long.draft?.upto ?? long.upto;
+            startWork(false);
+            progress('티팟 장기기억에 넣는 중…');
+            let message = '', warn = false;
+            const wasOpen = sidebarOpen();
+            try {
+                // 직접 쓴 글(정리한 적 없음)이면 지금 대화까지를 담은 것으로 본다
+                if (upto === null) upto = Math.max(0, (await latestTurn()) - longSettings().exclude);
+                const result = await writeLong(roomId, text, current => !current || current === long.written
+                    || confirm(`티팟 장기기억 ${current.length}자를 새 글 ${text.length}자로 바꿉니다.\n원래 글은 ‘지난 기록’에 보관합니다. 계속할까요?`));
+                if (result.status === 'kept') message = '넣지 않았습니다.';
+                else if (!recordWrite(roomId, text, upto, result, '수동')) { message = '보관하지 못했습니다.'; warn = true; }
+                else {
+                    ldirty = false;
+                    updateAuto(roomId, { paused: false, fails: 0, retryAt: 0, error: '', nextCheck: result.status === 'ok' ? loadedLastTurn() + AFTER_RUN : 0 });
+                    message = result.status === 'ok' ? '티팟 장기기억에 저장했습니다.'
+                        : '티팟에 장기기억 칸이 아직 없습니다(티팟이 20턴마다 만듭니다). 글은 보관했고, 자동 정리를 켜 두면 칸이 생겼을 때 넣습니다.';
+                    if (result.status === 'ok') showToast('티팟에 저장했습니다.');
                 }
             } catch (err) {
-                setNote('오류: ' + err.message, true);
+                message = '오류: ' + err.message;
+                warn = true;
             } finally {
-                lock(false);
-                renderSlot();
+                if (!wasOpen) closeSidebar();
+                endWork();
+                setLong(message, warn);
             }
         };
 
-        el('copy').onclick = async () => {
-            const text = result.value.trim();
-            if (!text) return setNote('복사할 내용이 없습니다. 먼저 ‘정리하기’를 눌러 주세요.', true);
-            if (wrongSlot()) return;
-            if (text.length > limitNow() && !confirm(`${text.length}자로 상한(${limitNow()}자)을 넘었습니다. 그래도 복사할까요?`)) return;
-            try { await navigator.clipboard.writeText(text); }
-            catch (_) { result.select(); document.execCommand('copy'); }
-            if (!keep(text)) return;
-            setNote(`복사하고 저장했습니다. 티팟 #${slotNow()} 칸의 연필 버튼을 눌러 전체를 바꿔 붙여 넣으세요.`);
-            showToast('복사하고 저장했습니다.');
-        };
-
-        run.onclick = async () => {
-            const api = { provider: el('provider').value, key: el('key').value.trim(), model: model.value.trim() };
-            if (!api.key || !api.model) {
-                el('apiBox').open = true;
-                return setNote('‘AI 연결’에 API 키와 모델을 입력해 주세요.', true);
-            }
-            if (getRoomId() !== roomId) return setNote('다른 채팅방으로 이동했습니다. 닫고 다시 열어 주세요.', true);
-            if (unsaved && !confirm('아직 저장하지 않은 결과를 새로 덮어씁니다. 계속할까요?')) return;
-            const number = slotNow();
-            const limit = limitNow();
-
-            lock(true);
-            const progress = m => setNote(m);
-            try {
-                progress('티팟 칸의 턴 범위를 읽는 중…');
-                const slot = await readSlot(number);
-                const msgs = await collectMessages(progress);
-                if (!msgs.length) throw new Error('대화를 읽지 못했습니다.');
-                if (getRoomId() !== roomId) throw new Error('읽는 중에 채팅방이 바뀌었습니다.');
-                const turns = numberTurns(msgs);
-                if (turns.total !== slot.total) throw new Error(`티팟은 ${slot.total}턴인데 읽은 대화는 ${turns.total}턴이라 멈췄습니다. 새로고침한 뒤 다시 해 주세요.`);
-                const [from, to] = slot.range;
-                const range = turns.list.filter(m => m.turn >= from && m.turn <= to);
-                if (!range.length) throw new Error(`${from}~${to}턴 대화를 찾지 못했습니다.`);
-                const room = loadRoom(roomId);
-                const before = Object.keys(room.slots).map(Number).filter(n => n < number).sort((a, b) => a - b)
-                    .map(n => room.slots[n].memory).filter(Boolean).join('\n\n');
-                const log = toLog(range);
-                progress(`${from}~${to}턴 정리 중… 메시지 ${range.length}개, ${log.length.toLocaleString()}자`);
-                let out = (await summarizeSlot(api, log, slot.range, limit, before)).trim();
-                out = await fitToLimit(api, out, limit, progress);
-                result.value = out;
-                pending = { slot: number, range: slot.range };
-                unsaved = true;
-                const notes = [`#${number} 칸(${from}~${to}턴)을 정리했습니다. 확인한 뒤 ‘티팟에 넣기’를 누르세요.`];
-                if (out.length > limit) notes.push(`아직 ${out.length}자로 상한을 넘습니다. 직접 줄이거나 다시 정리해 주세요.`);
-                setNote(notes.join('\n'), out.length > limit);
-            } catch (err) {
-                setNote('오류: ' + err.message, true);
-            } finally {
-                lock(false);
-                renderSlot();
-            }
-        };
-
-        renderSlot();
+        renderLong();
     }
 
     // ------------------------------------------------------ 버튼 주입
+    const buttonLabel = () => {
+        const { auto } = loadLong(getRoomId());
+        return '장기기억 요약' + (auto.on ? (auto.paused ? ' · 멈춤' : ' · 자동') : '');
+    };
+
     function ensureButton() {
         if (!isChatPage()) { document.querySelectorAll('.tpn-open').forEach(b => b.remove()); return; }
-        if ($('.tpn-open')) return;
+        const existing = $('.tpn-open');
+        if (existing) { const label = buttonLabel(); if (existing.textContent !== label) existing.textContent = label; return; }
         injectStyles();
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'tpn-open';
-        btn.textContent = '장기기억 요약';
+        btn.textContent = buttonLabel();
         btn.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); openDrawer(); });
         const gear = $('button[aria-label="채팅 설정"]');
         if (gear && gear.parentElement) {
@@ -823,5 +1246,6 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
     }
 
     setInterval(ensureButton, 1000);
+    setInterval(() => { autoTick().catch(err => console.warn('[장기기억 요약]', err)); }, 3000);
     ensureButton();
 })();
