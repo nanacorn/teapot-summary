@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         티팟 AI 요약 (장기기억용)
 // @namespace    https://teapotchat.com/
-// @version      3.5.2
+// @version      3.5.3
 // @updateURL    https://raw.githubusercontent.com/nanacorn/teapot-summary/main/teapot-summary.user.js
 // @downloadURL  https://raw.githubusercontent.com/nanacorn/teapot-summary/main/teapot-summary.user.js
 // @description  티팟 채팅을 내 Gemini API로 한국어 장기기억으로 정리해 티팟의 장기기억 칸에 넣는다(수동·자동)
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '3.5.2'; // 헤더의 @version과 같은 값으로 맞출 것 (팝업 제목에 표시)
+    const VERSION = '3.5.3'; // 헤더의 @version과 같은 값으로 맞출 것 (팝업 제목에 표시)
 
     const LS = {
         provider: 'teapot_ext_provider', // 'vertex' | 'aistudio'
@@ -859,10 +859,10 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
 `;
 
     const MODELS = [
+        ['gemini-3.1-pro-preview', '3.1 Pro Preview'], // 첫 줄이 기본값
+        ['gemini-3.8-flash', '3.8 Flash'],
         ['gemini-4-carbon', '4 Carbon'],
         ['gemini-4-argon', '4 Argon (이름 추정, 404면 직접 입력)'],
-        ['gemini-3.8-flash', '3.8 Flash'],
-        ['gemini-3.1-pro-preview', '3.1 Pro Preview'],
         ['gemini-3-flash-preview', '3 Flash Preview'],
         ['gemini-3.1-flash-lite-preview', '3.1 Flash-Lite'],
         ['gemini-2.5-pro', '2.5 Pro'],
