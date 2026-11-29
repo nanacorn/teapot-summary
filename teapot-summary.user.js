@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         티팟 AI 요약 (장기기억용)
 // @namespace    https://teapotchat.com/
-// @version      3.5.3
+// @version      3.5.4
 // @updateURL    https://raw.githubusercontent.com/nanacorn/teapot-summary/main/teapot-summary.user.js
 // @downloadURL  https://raw.githubusercontent.com/nanacorn/teapot-summary/main/teapot-summary.user.js
 // @description  티팟 채팅을 내 Gemini API로 한국어 장기기억으로 정리해 티팟의 장기기억 칸에 넣는다(수동·자동)
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '3.5.3'; // 헤더의 @version과 같은 값으로 맞출 것 (팝업 제목에 표시)
+    const VERSION = '3.5.4'; // 헤더의 @version과 같은 값으로 맞출 것 (팝업 제목에 표시)
 
     const LS = {
         provider: 'teapot_ext_provider', // 'vertex' | 'aistudio'
@@ -933,7 +933,7 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
       <label>API 키<input type="password" autocomplete="off" data-id="key"></label>
       <label>모델 (목록에서 고르거나 직접 입력)<input type="text" list="tpn-models" data-id="model"></label>
       <datalist id="tpn-models">${MODELS.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</datalist>
-      <p class="note">입력하면 바로 저장되고, 모든 채팅방에 똑같이 적용됩니다.</p>
+      <p class="note">Vertex 사용자의 경우 3.1 프로를 추천합니다.</p>
     </details>
     <details><summary>정리 규칙(프롬프트)</summary>
       <label>요약 지침<textarea rows="10" data-id="prompt"></textarea></label>
