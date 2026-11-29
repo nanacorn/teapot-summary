@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         티팟 AI 요약 (장기기억용)
 // @namespace    https://teapotchat.com/
-// @version      3.5.0
+// @version      3.5.2
 // @updateURL    https://raw.githubusercontent.com/nanacorn/teapot-summary/main/teapot-summary.user.js
 // @downloadURL  https://raw.githubusercontent.com/nanacorn/teapot-summary/main/teapot-summary.user.js
 // @description  티팟 채팅을 내 Gemini API로 한국어 장기기억으로 정리해 티팟의 장기기억 칸에 넣는다(수동·자동)
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '3.5.0'; // 헤더의 @version과 같은 값으로 맞출 것 (팝업 제목에 표시)
+    const VERSION = '3.5.2'; // 헤더의 @version과 같은 값으로 맞출 것 (팝업 제목에 표시)
 
     const LS = {
         provider: 'teapot_ext_provider', // 'vertex' | 'aistudio'
@@ -257,8 +257,18 @@
 
     const COMPRESS_SYSTEM = '너는 롤플레잉 장기기억 편집기다. 형식([제목]과 - 항목)과 시간 순서를 유지한다. 오래된 사소한 사건과 묘사부터 줄이거나 합치고, 관계 변화·약속·비밀과 누가 아는지·떡밥·확정 설정·고유명사는 남긴다. 시도·약속·완료, 사실·소문·거짓말의 구분을 바꾸지 않는다. 사건의 성격과 강도를 바꾸지 않고, 없던 내용을 만들지 않는다. 한국어로만, 본문만 출력한다.';
 
+    // 서랍의 '중점 반영' 칸. 정리 규칙·압축 지침보다 앞선다.
+    const focusBlock = focus => focus?.trim() ? `[최우선 지시]
+아래는 사용자가 직접 정한 중점 반영 내용입니다. 정리 규칙과 충돌하면 **이 지시를 따릅니다.** 여기에 해당하는 내용은 빠뜨리지 말고 더 자세히 남기고, 분량이 부족하면 다른 내용을 먼저 줄입니다.
+단, 채팅에 없는 사실은 만들지 않고 글자 수 상한은 지킵니다.
+
+[중점 반영 내용 시작]
+${focus.trim()}
+[중점 반영 내용 끝]` : '';
+    const withFocus = (system, focus) => [system, focusBlock(focus)].filter(Boolean).join('\n\n');
+
     function shrink(api, text, target) {
-        return callModel(api, localStorage.getItem(LS.compress) || COMPRESS_SYSTEM,
+        return callModel(api, withFocus(localStorage.getItem(LS.compress) || COMPRESS_SYSTEM, api.focus),
             `아래 장기기억(${text.length}자)을 공백 포함 ${target}자 안팎으로 줄여 다시 출력하세요.\n\n${text}`);
     }
 
@@ -416,7 +426,7 @@
     // room.long = { text, upto(정리한 마지막 턴), written(티팟에 마지막으로 쓴 글), recordId(그때의 티팟 기록),
     //               draft:{ text, upto }(아직 넣지 않은 결과), history, original(처음 덮기 전 티팟 글), auto }
     function longOf(room) {
-        const long = { text: '', upto: null, written: '', recordId: null, draft: null, history: [], original: null, ...room.long };
+        const long = { focus: '', text: '', upto: null, written: '', recordId: null, draft: null, history: [], original: null, ...room.long };
         long.auto = { on: false, nextCheck: 0, fails: 0, retryAt: 0, paused: false, error: '', lastRun: 0, ...room.long?.auto };
         return long;
     }
@@ -480,11 +490,11 @@ ${before}
 [기존 장기기억 끝]
 
 ` : '';
-            const ask = () => callModel(api, getSystemPrompt(), `[초강력 지시사항]
+            const ask = () => callModel(api, withFocus(getSystemPrompt(), api.focus), `[초강력 지시사항]
 [채팅 내역]은 ${a}~${b}턴입니다. **이 구간에서 새로 일어난 일만** 처음부터 끝까지 누락 없이 시간순으로 요약하세요.
 **글자 수 상한: 공백 포함 ${settings.piece}자.** 상한을 채우려고 늘려 쓰지 말고 필요한 만큼만 씁니다. 한국어로만 출력하세요.
 
-${reference}[채팅 내역 시작]
+${api.focus?.trim() ? focusBlock(api.focus) + '\n\n' : ''}${reference}[채팅 내역 시작]
 ${toLog(part)}
 [채팅 내역 끝]`);
             let piece = '';
@@ -701,6 +711,7 @@ ${toLog(part)}
                 if (!api.key) throw new Error('API 키가 없습니다. 서랍의 ‘AI 연결’에 넣어 주세요.');
                 api.signal = ctrl.signal;
                 api.onWait = workPill;
+                api.focus = long.focus;
                 const target = last - Math.max(1, settings.exclude);
                 workPill(`${long.upto + 1}~${target}턴 정리하는 중…`);
                 const text = await buildLong(api, long.text, long.upto + 1, target, settings, workPill, (acc, upto) => {
@@ -838,6 +849,8 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
 .tpn .primary{background:var(--accent);color:var(--on)}
 .tpn .ghost{background:transparent;color:var(--accent)}
 .tpn footer button:disabled{opacity:.45;cursor:default}
+.tpn .focus{padding:10px 20px 0;border-top:1px solid var(--line)}
+.tpn .focus+footer{border-top:0;padding-top:10px}
 .tpn [hidden]{display:none!important}
 .tpn .check{display:flex;align-items:center;gap:8px;color:var(--ink);font-size:13px;margin-top:8px;cursor:pointer}
 #tpn-pill{position:fixed;left:50%;bottom:96px;transform:translateX(-50%);z-index:2147483500;display:flex;align-items:center;gap:10px;padding:8px 14px;border-radius:999px;background:#1a1a1a;color:#fff;font-size:12px;box-shadow:0 4px 20px rgba(0,0,0,.25);white-space:nowrap;max-width:94vw;overflow:hidden}
@@ -848,6 +861,7 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
     const MODELS = [
         ['gemini-4-carbon', '4 Carbon'],
         ['gemini-4-argon', '4 Argon (이름 추정, 404면 직접 입력)'],
+        ['gemini-3.8-flash', '3.8 Flash'],
         ['gemini-3.1-pro-preview', '3.1 Pro Preview'],
         ['gemini-3-flash-preview', '3 Flash Preview'],
         ['gemini-3.1-flash-lite-preview', '3.1 Flash-Lite'],
@@ -929,6 +943,7 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
     </details>
   </main>
   <div class="work" data-id="work" role="status" hidden><span class="spin"></span><span class="work-text" data-id="workText"></span><span class="work-time" data-id="workTime"></span><button type="button" class="link" data-id="stop">중지</button></div>
+  <div class="focus"><label>중점적으로 반영할 내용 (정리 규칙보다 우선)<textarea rows="3" data-id="focus" placeholder="예: 두 사람이 한 약속과 호칭 변화는 꼭 남겨 줘"></textarea></label></div>
   <footer>
     <button type="button" class="ghost" data-id="lrun">정리하기</button>
     <button type="button" class="ghost" data-id="lcopy">복사</button>
@@ -946,6 +961,8 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
         el('key').value = keys[savedProvider];
         el('model').value = localStorage.getItem(LS.model) || MODELS[0][0];
         el('prompt').value = getSystemPrompt();
+        el('focus').value = loadLong(roomId).focus;
+        el('focus').addEventListener('input', () => updateLong(roomId, { focus: el('focus').value }));
         el('apiBox').open = !keys[savedProvider];
 
         const setLong = (text, warn) => { lnote.textContent = text; lnote.classList.toggle('over', !!warn); };
@@ -953,7 +970,7 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
         // 작동 중 표시: 돌아가는 원 + 지금 하는 일 + 지난 시간. 끝나거나 멈추면 사라진다.
         let stopper = null, ticking = 0;
         const progress = text => { el('workText').textContent = text; };
-        const lock = on => { busy = on; ['lrun', 'lcopy', 'linsert', 'lfrom', 'lto', 'lfresh', 'aon'].forEach(id => { el(id).disabled = on; }); };
+        const lock = on => { busy = on; ['lrun', 'lcopy', 'linsert', 'lfrom', 'lto', 'lfresh', 'aon', 'focus'].forEach(id => { el(id).disabled = on; }); };
         function startWork(canStop) {
             stopper = new AbortController();
             const since = Date.now();
@@ -1142,6 +1159,7 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
             startWork(true);
             api.signal = stopper.signal;
             api.onWait = progress;
+            api.focus = el('focus').value;
             let done = null;
             const skipped = [];
             try {
