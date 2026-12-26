@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         티팟 AI 요약 (장기기억용)
 // @namespace    https://teapotchat.com/
-// @version      3.5.4
+// @version      3.6.0
 // @updateURL    https://raw.githubusercontent.com/nanacorn/teapot-summary/main/teapot-summary.user.js
 // @downloadURL  https://raw.githubusercontent.com/nanacorn/teapot-summary/main/teapot-summary.user.js
 // @description  티팟 채팅을 내 Gemini API로 한국어 장기기억으로 정리해 티팟의 장기기억 칸에 넣는다(수동·자동)
@@ -14,7 +14,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '3.5.4'; // 헤더의 @version과 같은 값으로 맞출 것 (팝업 제목에 표시)
+    const VERSION = '3.6.0'; // 헤더의 @version과 같은 값으로 맞출 것 (팝업 제목에 표시)
 
     const LS = {
         provider: 'teapot_ext_provider', // 'vertex' | 'aistudio'
@@ -390,7 +390,8 @@ ${focus.trim()}
     }
 
     // ------------------------------------------------ 티팟 '요약 메모리' 창
-    const TEAPOT_MAX = 10000;
+    const TEAPOT_MAX = 500000; // 티팟 칸의 최대 길이. 기본 상한은 LONG_DEFAULTS.limit(길수록 리프와 AI 비용이 늘어난다)
+    const FIXED_PLAN = '정량제 채팅방에서는 티팟 요약 메모리를 쓸 수 없습니다. 종량제 채팅방에서만 넣을 수 있습니다.';
 
     async function waitFor(get, message, ms = 8000) {
         for (let t = 0; t < ms; t += 100) {
@@ -510,12 +511,13 @@ ${toLog(part)}
     }
 
     // ------------------------------------------------ 장기기억: 티팟 칸 읽기·쓰기
-    // '요약 메모리' 맨 위의 장기기억 블록. 머리줄에 'Long-Term Memory'와 보관함 버튼·연필 버튼이 있다.
+    // '요약 메모리' 맨 위의 장기기억 카드. 보관함 버튼은 장기기억에만 있어 이것을 기준으로 찾는다.
+    // 카드 > 머리줄 > 버튼 묶음(전체화면·보관함·번역·다시 만들기·고치기)
     function longHeader(panel) {
         const archive = panel?.querySelector('button[aria-label="장기기억 보관함 열기"]');
-        let row = archive?.parentElement;
-        while (row && row !== panel && !row.textContent.includes('Long-Term Memory')) row = row.parentElement;
-        return row && row !== panel ? { archive, root: row.parentElement } : null;
+        const tools = archive?.parentElement;
+        const root = tools?.parentElement?.parentElement;
+        return root && root !== panel && panel.contains(root) ? { tools, root } : null;
     }
 
     // 티팟 화면이 들고 있는 장기기억 기록(번호 id). 직접 고친 것과 티팟이 새로 만든 것을 구분하는 데 쓴다.
@@ -533,7 +535,9 @@ ${toLog(part)}
     }
 
     const gearButton = () => $('button[aria-label="채팅 설정"]');
-    const sidebarOpen = () => !!$('aside.right-0.translate-x-0');
+    const openSidebar = () => $('aside.right-0.translate-x-0');
+    const sidebarOpen = () => !!openSidebar();
+    const memoryMenu = () => [...document.querySelectorAll('button')].find(b => b.innerText.trim() === '요약 메모리');
 
     // 창을 닫았다가 다시 열어 티팟이 장기기억을 새로 불러오게 한다(켜 둔 창은 옛 기록을 들고 있을 수 있다)
     async function openMemoryFresh() {
@@ -541,40 +545,46 @@ ${toLog(part)}
         if (sidebarOpen()) { gearButton().click(); await sleep(450); }
         gearButton().click();
         await sleep(450);
-        const menu = await waitFor(() => [...document.querySelectorAll('button')].find(b => b.innerText.trim() === '요약 메모리'), '티팟의 ‘요약 메모리’ 버튼을 찾지 못했습니다.');
+        const menu = await waitFor(memoryMenu, '티팟의 ‘요약 메모리’ 버튼을 찾지 못했습니다.');
+        await waitFor(() => !menu.disabled, FIXED_PLAN, 3000);
         menu.click();
         await sleep(600);
         return waitFor(() => {
             const panel = memoryPanel();
-            if (!panel || panel.querySelector('.animate-spin')) return null;
-            // 장기기억 칸이 없는 방은 다른 목록이나 '없습니다' 안내가 뜬 것으로 다 불러왔다고 본다
-            return longHeader(panel) || /#\d+ \(|생성된 메모리가 없습니다/.test(panel.textContent) ? panel : null;
-        }, '티팟 요약 메모리를 불러오지 못했습니다.', 12000);
+            return panel && !panel.querySelector('.animate-spin') && longHeader(panel) ? panel : null;
+        }, '티팟 장기기억 칸을 찾지 못했습니다. 새로고침해도 같으면 티팟 화면이 바뀐 것이니 ‘복사’를 써 주세요.', 12000);
     }
 
     const closeSidebar = () => { if (sidebarOpen()) gearButton()?.click(); };
+
+    // 자동 작업 뒤 설정 창을 원래대로 되돌린다
+    async function restoreSidebar(wasOpen) {
+        closeSidebar();
+        if (!wasOpen) return;
+        await sleep(450);
+        if (isChatPage() && !sidebarOpen()) gearButton()?.click();
+    }
 
     const longButton = (root, label) => [...root.querySelectorAll('button')].find(b => b.innerText.trim() === label);
 
     async function openLongEditor() {
         const panel = await openMemoryFresh();
         const block = longHeader(panel);
-        if (!block) return null; // 티팟이 아직 장기기억을 만들지 않은 방
         if (panel.querySelector('textarea')) throw new Error('티팟에서 편집 중인 칸을 먼저 저장하거나 취소해 주세요.');
         const recordId = longRecordId(block.root);
-        const pencil = block.archive.nextElementSibling?.closest('button');
-        if (!pencil) throw new Error('티팟 화면 구조가 바뀐 것 같습니다. ‘복사’를 써 주세요.');
+        // 옆의 ‘번역’·‘다시 만들기’는 리프가 드는 버튼이라 위치가 아니라 이름으로만 찾는다
+        const pencil = block.tools.querySelector('button[aria-label="고치기"]');
+        if (!pencil || pencil.disabled) throw new Error('티팟 장기기억의 ‘고치기’ 버튼을 누를 수 없습니다. 티팟이 기억을 만드는 중이면 끝난 뒤 다시 해 주세요.');
         pencil.click();
-        const area = await waitFor(() => block.root.querySelector('textarea'), '티팟 장기기억 편집 칸이 열리지 않았습니다.');
+        const area = await waitFor(() => block.root.querySelector('textarea[aria-label="장기기억"]'), '티팟 장기기억 편집 칸이 열리지 않았습니다.');
         return { root: block.root, area, recordId };
     }
 
     // 장기기억 칸을 text로 바꾼다. decide(지금 글, 기록 id)가 false면 그대로 둔다.
-    // 돌려주는 status: 'none'(칸 없음) | 'kept'(쓰지 않음) | 'ok'
+    // 돌려주는 status: 'kept'(쓰지 않음) | 'ok'
     async function writeLong(roomId, text, decide) {
         for (let attempt = 0; ; attempt++) {
             const editor = await openLongEditor();
-            if (!editor) return { status: 'none' };
             const { root, area, recordId } = editor;
             const current = area.value.replace(/\r\n/g, '\n').trim();
             const cancel = () => longButton(root, '취소')?.click();
@@ -590,7 +600,6 @@ ${toLog(part)}
             await sleep(500);
             // 다시 불러와 확인한다. 저장하는 사이에 티팟이 새 기록을 만들었으면 한 번 더 쓴다.
             const again = await openLongEditor();
-            if (!again) throw new Error('저장 뒤 장기기억 칸을 다시 찾지 못했습니다.');
             const saved = again.area.value.replace(/\r\n/g, '\n').trim();
             longButton(again.root, '취소')?.click();
             await sleep(150);
@@ -609,8 +618,8 @@ ${toLog(part)}
             history = withHistory({ ...long, history, upto }, text, label);
             return {
                 text, upto, draft: null, history,
-                written: result.status === 'ok' ? text : long.written,
-                recordId: result.status === 'ok' ? result.recordId : long.recordId,
+                written: text,
+                recordId: result.recordId,
                 original: long.original || (foreign ? { text: previous, at: Date.now() } : null),
             };
         });
@@ -648,7 +657,9 @@ ${toLog(part)}
     }
 
     function userBusy() {
-        if ($('.tpn-back') || sidebarOpen() || $('[role="dialog"]:not(.tpn)[data-state="open"]')) return true;
+        // 티팟은 설정 창을 열어 둔 채 시작하기도 한다. 첫 화면(‘설정’)만 열려 있으면 쓰는 중으로 보지 않는다.
+        const side = openSidebar();
+        if ($('.tpn-back') || (side && side.getAttribute('aria-label') !== '설정') || $('[role="dialog"]:not(.tpn)[data-state="open"]')) return true;
         return [...document.querySelectorAll('textarea,[contenteditable="true"]')]
             .some(a => !a.closest('aside') && (a.value ?? a.textContent).trim());
     }
@@ -689,24 +700,22 @@ ${toLog(part)}
         const settings = longSettings();
         const ctrl = new AbortController();
         autoBusy = ctrl;
-        let opened = false;
+        let opened = false, wasOpen = false;
         const skipped = [];
         try {
             let long = loadLong(roomId);
             if (job === 'summarize') {
-                // AI를 부르기 전에 티팟 칸을 읽어, 직접 고친 글이 있으면 거기에 이어 붙인다
-                if (long.written && long.text === long.written) {
-                    workPill('티팟 장기기억 확인 중…');
-                    opened = true;
-                    const editor = await openLongEditor();
-                    if (editor) {
-                        const current = editor.area.value.replace(/\r\n/g, '\n').trim();
-                        longButton(editor.root, '취소')?.click();
-                        if (current && editedByUser(long, current, editor.recordId)) { adopt(roomId, current); long = loadLong(roomId); }
-                    }
-                    closeSidebar();
-                    opened = false;
-                }
+                // AI를 부르기 전에 티팟 칸을 열어 본다. 넣을 수 없는 방이면 여기서 멈춰 AI 비용이 들지 않는다.
+                // 직접 고친 글이 있으면 거기에 이어 붙인다.
+                workPill('티팟 장기기억 확인 중…');
+                wasOpen = sidebarOpen();
+                opened = true;
+                const editor = await openLongEditor();
+                const current = editor.area.value.replace(/\r\n/g, '\n').trim();
+                longButton(editor.root, '취소')?.click();
+                if (current && long.text === long.written && editedByUser(long, current, editor.recordId)) { adopt(roomId, current); long = loadLong(roomId); }
+                await restoreSidebar(wasOpen);
+                opened = false;
                 const api = apiFromStorage();
                 if (!api.key) throw new Error('API 키가 없습니다. 서랍의 ‘AI 연결’에 넣어 주세요.');
                 api.signal = ctrl.signal;
@@ -715,7 +724,7 @@ ${toLog(part)}
                 const target = last - Math.max(1, settings.exclude);
                 workPill(`${long.upto + 1}~${target}턴 정리하는 중…`);
                 const text = await buildLong(api, long.text, long.upto + 1, target, settings, workPill, (acc, upto) => {
-                    if (acc.length > TEAPOT_MAX) throw new Error(`정리한 글이 ${acc.length}자로 티팟 칸(${TEAPOT_MAX}자)을 넘습니다. 수동으로 줄여 주세요.`);
+                    if (acc.length > Math.min(TEAPOT_MAX, settings.limit * 1.2)) throw new Error(`정리한 글이 ${acc.length}자로 상한(${settings.limit}자)을 크게 넘습니다. 수동으로 줄여 주세요.`);
                     const before = loadLong(roomId);
                     if (!updateLong(roomId, { text: acc, upto, history: withHistory({ ...before, upto }, acc, '자동') })) throw new Error('브라우저 저장 공간이 가득 찼습니다.');
                 }, range => skipped.push(range));
@@ -729,9 +738,11 @@ ${toLog(part)}
                 return;
             }
             workPill('티팟 장기기억 확인 중…');
+            wasOpen = sidebarOpen();
             opened = true;
             let edited = null;
             let result = await writeLong(roomId, long.text, (current, recordId) => {
+                if (!current && long.recordId && !recordId) throw new Error('티팟 장기기억이 비어 보여 넣지 않았습니다. 새로고침한 뒤 수동으로 확인해 주세요.');
                 if (!current || !editedByUser(long, current, recordId)) return true;
                 edited = current;
                 return false;
@@ -756,7 +767,7 @@ ${toLog(part)}
             }
             updateAuto(roomId, {
                 fails: 0, retryAt: 0, lastRun: Date.now(),
-                error: [result.status === 'none' ? '티팟에 장기기억 칸이 아직 없어 보관만 했습니다.' : '', skipped.length ? `AI 안전 필터로 건너뛴 턴: ${skipped.join(', ')}` : ''].filter(Boolean).join('\n'),
+                error: skipped.length ? `AI 안전 필터로 건너뛴 턴: ${skipped.join(', ')}` : '',
                 nextCheck: job === 'summarize' ? Math.min(last + AFTER_RUN, nextCycleCheck(last)) : nextCycleCheck(last),
             });
         } catch (err) {
@@ -764,11 +775,12 @@ ${toLog(part)}
                 updateAuto(roomId, { retryAt: Date.now() + AUTO_RETRY[1], error: '중지했습니다. 5분 뒤 다시 확인합니다.' });
             } else {
                 const fails = loadLong(roomId).auto.fails + 1;
-                updateAuto(roomId, { fails, paused: fails >= 3, retryAt: Date.now() + AUTO_RETRY[Math.min(fails, 2) - 1], error: err.message });
-                showToast(fails >= 3 ? '장기기억 자동 정리를 멈췄습니다. 서랍에서 확인해 주세요.' : '장기기억 자동 정리 실패. 잠시 뒤 다시 합니다.');
+                const paused = fails >= 3 || err.message === FIXED_PLAN;
+                updateAuto(roomId, { fails, paused, retryAt: Date.now() + AUTO_RETRY[Math.min(fails, 2) - 1], error: err.message });
+                showToast(paused ? '장기기억 자동 정리를 멈췄습니다. 서랍에서 확인해 주세요.' : '장기기억 자동 정리 실패. 잠시 뒤 다시 합니다.');
             }
         } finally {
-            if (opened) closeSidebar();
+            if (opened) await restoreSidebar(wasOpen);
             workPill('');
             autoBusy = null;
         }
@@ -921,10 +933,10 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
         <label>최근 제외 턴 수<input type="number" min="0" data-set="exclude"></label>
         <label>한 번 요약 글자 수<input type="number" min="200" step="100" data-set="piece"></label>
         <label>참고할 앞 요약 글자 수<input type="number" min="0" step="500" data-set="ref"></label>
-        <label>전체 글자 수 상한<input type="number" min="1000" max="10000" step="500" data-set="limit"></label>
+        <label>전체 글자 수 상한<input type="number" min="1000" max="${TEAPOT_MAX}" step="500" data-set="limit"></label>
         <label>자동 실행 주기(턴)<input type="number" min="1" data-set="interval"></label>
       </div>
-      <p class="note">1턴 = 내 입력 1번 + 답변 1번. 전체 상한을 넘으면 오래된 쪽부터 압축합니다. 자동은 재생성에 대비해 마지막 1턴 이상을 항상 제외합니다. 설정은 모든 채팅방에 적용됩니다.</p>
+      <p class="note">1턴 = 내 입력 1번 + 답변 1번. 전체 상한을 넘으면 오래된 쪽부터 압축합니다. 상한을 올리면 답변마다 드는 리프와 압축 비용이 늘어납니다. 자동은 재생성에 대비해 마지막 1턴 이상을 항상 제외합니다. 설정은 모든 채팅방에 적용됩니다.</p>
       <button type="button" class="link" data-id="lsetReset">기본값으로 되돌리기</button>
     </details>
     <details><summary>지난 기록</summary><ul data-id="lhistory"></ul></details>
@@ -1170,7 +1182,8 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
                 if (from > to) { setLong(`새로 정리할 턴이 없습니다. 지금 ${last}턴${base ? `, ${base.upto}턴까지 정리함` : ''}.`); return; }
                 const calls = Math.ceil((to - from + 1) / settings.chunk);
                 const overlap = base && from <= base.upto ? `\n주의: ${base.upto}턴까지는 이미 정리돼 있어 겹쳐 들어갑니다.` : '';
-                if (!confirm(`${from}~${to}턴을 ${settings.chunk}턴씩 정리합니다.\nAI를 ${calls}번 이상 부릅니다(내 키 사용량).\n티팟에는 아직 넣지 않습니다.${overlap}\n계속할까요?`)) { setLong('시작하지 않았습니다.'); return; }
+                const fixed = memoryMenu()?.disabled ? `\n주의: ${FIXED_PLAN} 정리한 글은 복사만 할 수 있습니다.` : '';
+                if (!confirm(`${from}~${to}턴을 ${settings.chunk}턴씩 정리합니다.\nAI를 ${calls}번 이상 부릅니다(내 키 사용량).\n티팟에는 아직 넣지 않습니다.${overlap}${fixed}\n계속할까요?`)) { setLong('시작하지 않았습니다.'); return; }
                 ldirty = false;
                 await buildLong(api, base?.text || '', from, to, settings, progress, (acc, upto) => {
                     const reached = Math.max(upto, base?.upto ?? upto);
@@ -1203,6 +1216,8 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
             const text = lresult.value.replace(/\r\n/g, '\n').trim();
             if (!text) return setLong('넣을 내용이 없습니다. 먼저 ‘정리하기’를 눌러 주세요.', true);
             if (text.length > TEAPOT_MAX) return setLong(`${text.length}자라 티팟 칸(${TEAPOT_MAX}자)에 들어가지 않습니다. 줄여 주세요.`, true);
+            const { limit } = longSettings();
+            if (text.length > limit && !confirm(`${text.length}자로 설정한 상한(${limit}자)을 넘습니다. 길수록 답변마다 리프가 더 듭니다. 그대로 넣을까요?`)) return;
             if (roomGone()) return;
             if (autoBusy) return setLong('자동 정리가 돌고 있습니다. 끝난 뒤 눌러 주세요.', true);
             const long = loadLong(roomId);
@@ -1214,16 +1229,15 @@ html.dark .tpn,[data-theme="dark"] .tpn{--bg:#1b1d1c;--ink:#ecebe6;--sub:#9aa29f
             try {
                 // 직접 쓴 글(정리한 적 없음)이면 지금 대화까지를 담은 것으로 본다
                 if (upto === null) upto = Math.max(0, (await latestTurn()) - longSettings().exclude);
-                const result = await writeLong(roomId, text, current => !current || current === long.written
+                const result = await writeLong(roomId, text, (current, recordId) => (!current && (recordId || !long.recordId)) || (current && current === long.written)
                     || confirm(`티팟 장기기억 ${current.length}자를 새 글 ${text.length}자로 바꿉니다.\n원래 글은 ‘지난 기록’에 보관합니다. 계속할까요?`));
                 if (result.status === 'kept') message = '넣지 않았습니다.';
                 else if (!recordWrite(roomId, text, upto, result, '수동')) { message = '보관하지 못했습니다.'; warn = true; }
                 else {
                     ldirty = false;
-                    updateAuto(roomId, { paused: false, fails: 0, retryAt: 0, error: '', nextCheck: result.status === 'ok' ? loadedLastTurn() + AFTER_RUN : 0 });
-                    message = result.status === 'ok' ? '티팟 장기기억에 저장했습니다.'
-                        : '티팟에 장기기억 칸이 아직 없습니다(티팟이 20턴마다 만듭니다). 글은 보관했고, 자동 정리를 켜 두면 칸이 생겼을 때 넣습니다.';
-                    if (result.status === 'ok') showToast('티팟에 저장했습니다.');
+                    updateAuto(roomId, { paused: false, fails: 0, retryAt: 0, error: '', nextCheck: loadedLastTurn() + AFTER_RUN });
+                    message = '티팟 장기기억에 저장했습니다.';
+                    showToast('티팟에 저장했습니다.');
                 }
             } catch (err) {
                 message = '오류: ' + err.message;
